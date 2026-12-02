@@ -1,4 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
+
+const VIRTUALIZATION_THRESHOLD = 50
 
 function PlayingBars() {
   return (
@@ -507,6 +510,31 @@ function TrackList({
   onToggleSaveArtist,
   onToggleSaveTrack
 }) {
+  const scrollParentRef = useRef(null)
+  const shouldVirtualize = tracks.length >= VIRTUALIZATION_THRESHOLD
+
+  const rowVirtualizer = useVirtualizer({
+    count: shouldVirtualize ? tracks.length : 0,
+    getScrollElement: () => scrollParentRef.current,
+    estimateSize: () => 58,
+    overscan: 8,
+    initialRect: { width: 800, height: 600 },
+    observeElementRect: (instance, cb) => {
+      const el = instance.scrollElement
+      if (!el) return
+      const emit = () => {
+        const rect = el.getBoundingClientRect()
+        cb(rect.height > 0 ? { width: rect.width, height: rect.height } : { width: 800, height: 600 })
+      }
+      emit()
+      if (typeof ResizeObserver !== 'undefined') {
+        const ro = new ResizeObserver(emit)
+        ro.observe(el)
+        return () => ro.disconnect()
+      }
+    },
+  })
+
   if (tracks.length === 0) {
     const isFilteredState = Boolean(filterQuery || isFiltered)
     const title = emptyTitle || (isFilteredState ? 'No matching tracks' : 'No tracks in this playlist yet')
@@ -556,33 +584,83 @@ function TrackList({
         </div>
       </div>
 
-      {/* Table Song Rows */}
-      {tracks.map((track, idx) => {
-        const isActive = idx === currentIndex
-        const normPath = track.path ? track.path.replace(/\\/g, '/') : ''
-        const dur = durations[track.path] ?? durations[normPath] ?? durations[normPath.replace(/\//g, '\\')] ?? track.duration
-        const isFav = favorites.includes(track.path) || favorites.includes(normPath)
+      {/* Table Song Rows (virtualized automatically for 50+ track libraries) */}
+      {shouldVirtualize ? (
+        <div
+          ref={scrollParentRef}
+          className="track-list-virtual-scroll"
+          data-testid="track-list-virtualized"
+          style={{ maxHeight: '65vh', overflowY: 'auto', position: 'relative' }}
+        >
+          <div style={{ height: `${rowVirtualizer.getTotalSize()}px`, width: '100%', position: 'relative' }}>
+            {rowVirtualizer.getVirtualItems().map((virtualRow) => {
+              const idx = virtualRow.index
+              const track = tracks[idx]
+              const isActive = idx === currentIndex
+              const normPath = track.path ? track.path.replace(/\\/g, '/') : ''
+              const dur = durations[track.path] ?? durations[normPath] ?? durations[normPath.replace(/\//g, '\\')] ?? track.duration
+              const isFav = favorites.includes(track.path) || favorites.includes(normPath)
 
-        return (
-          <TrackRowItem
-            key={track.id || track.path || idx}
-            track={track}
-            idx={idx}
-            isActive={isActive}
-            isPlaying={isPlaying}
-            dur={dur}
-            isFav={isFav}
-            token={token}
-            onPlayTrack={onPlayTrack}
-            onTogglePlay={onTogglePlay}
-            onToggleFavorite={onToggleFavorite}
-            onAddToPlaylist={onAddToPlaylist}
-            onDownloadTrack={onDownloadTrack}
-            savedTracks={savedTracks}
-            onToggleSaveTrack={onToggleSaveTrack}
-          />
-        )
-      })}
+              return (
+                <div
+                  key={track.id || track.path || idx}
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    transform: `translateY(${virtualRow.start}px)`,
+                  }}
+                >
+                  <TrackRowItem
+                    track={track}
+                    idx={idx}
+                    isActive={isActive}
+                    isPlaying={isPlaying}
+                    dur={dur}
+                    isFav={isFav}
+                    token={token}
+                    onPlayTrack={onPlayTrack}
+                    onTogglePlay={onTogglePlay}
+                    onToggleFavorite={onToggleFavorite}
+                    onAddToPlaylist={onAddToPlaylist}
+                    onDownloadTrack={onDownloadTrack}
+                    savedTracks={savedTracks}
+                    onToggleSaveTrack={onToggleSaveTrack}
+                  />
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      ) : (
+        tracks.map((track, idx) => {
+          const isActive = idx === currentIndex
+          const normPath = track.path ? track.path.replace(/\\/g, '/') : ''
+          const dur = durations[track.path] ?? durations[normPath] ?? durations[normPath.replace(/\//g, '\\')] ?? track.duration
+          const isFav = favorites.includes(track.path) || favorites.includes(normPath)
+
+          return (
+            <TrackRowItem
+              key={track.id || track.path || idx}
+              track={track}
+              idx={idx}
+              isActive={isActive}
+              isPlaying={isPlaying}
+              dur={dur}
+              isFav={isFav}
+              token={token}
+              onPlayTrack={onPlayTrack}
+              onTogglePlay={onTogglePlay}
+              onToggleFavorite={onToggleFavorite}
+              onAddToPlaylist={onAddToPlaylist}
+              onDownloadTrack={onDownloadTrack}
+              savedTracks={savedTracks}
+              onToggleSaveTrack={onToggleSaveTrack}
+            />
+          )
+        })
+      )}
     </div>
   )
 }

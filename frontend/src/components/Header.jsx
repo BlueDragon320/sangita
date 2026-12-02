@@ -16,7 +16,8 @@ function Header({
   onLogout,
   onOpenDevices,
   deviceCount,
-  onOpenMobileMenu
+  onOpenMobileMenu,
+  onOpenCommandPalette
 }) {
   const [dropdownOpen, setDropdownOpen] = useState(false);
 
@@ -89,6 +90,30 @@ function Header({
               data-testid="header-search-clear"
             >
               &times;
+            </button>
+          )}
+          {onOpenCommandPalette && (
+            <button
+              type="button"
+              onClick={onOpenCommandPalette}
+              className="header-cp-trigger"
+              title="Quick Search (Ctrl+K)"
+              aria-label="Open quick search palette"
+              data-testid="header-command-palette-btn"
+              style={{
+                marginLeft: 6,
+                padding: '2px 7px',
+                borderRadius: 6,
+                border: '1px solid var(--border, rgba(255,255,255,0.14))',
+                background: 'var(--card, rgba(255,255,255,0.05))',
+                color: 'var(--text-dim, #94a3b8)',
+                fontSize: '0.72rem',
+                fontWeight: 700,
+                cursor: 'pointer',
+                flexShrink: 0,
+              }}
+            >
+              Ctrl+K
             </button>
           )}
         </div>

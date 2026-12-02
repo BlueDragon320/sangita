@@ -23,6 +23,8 @@ export default defineConfig({
         manualChunks: {
           'vendor': ['react', 'react-dom'],
           'sync': ['socket.io-client'],
+          'recharts': ['recharts'],
+          'tanstack': ['@tanstack/react-query', '@tanstack/react-virtual'],
         }
       }
     },

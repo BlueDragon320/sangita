@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo, Suspense } from 'react'
+import { QueryClientProvider } from '@tanstack/react-query'
+import { createSangitaQueryClient } from './utils/queryClient.js'
 import Login      from './components/Login.jsx'
 import Sidebar    from './components/Sidebar.jsx'
 import Header     from './components/Header.jsx'
@@ -169,8 +171,14 @@ import ErrorBoundary from './components/ErrorBoundary.jsx'
 import DiscoverView, { matchIndividualLetters, ArtistAvatar, PlaylistThumb, isArtistName, isPlaylistName } from './components/DiscoverView.jsx'
 import { rankMatch, compareSearchResults, normalizeSearchText } from './utils/searchEngine.js'
 import ArtistDetailView from './components/ArtistDetailView.jsx'
+import CommandPalette from './components/CommandPalette.jsx'
 
 export default function App() {
+  const queryClientRef = useRef(null)
+  if (!queryClientRef.current) {
+    queryClientRef.current = createSangitaQueryClient()
+  }
+
   const [token,           setToken]           = useState(() => localStorage.getItem('sangita_token') || '')
   const [username,        setUsername]        = useState(() => localStorage.getItem('sangita_user')  || '')
   const [role,            setRole]            = useState(() => localStorage.getItem('sangita_role')  || '')
@@ -229,6 +237,8 @@ export default function App() {
   const [lyricsData,         setLyricsData]         = useState(null)
   const [lyricsLoading,      setLyricsLoading]      = useState(false)
   const [toastNotification,  setToastNotification]  = useState(null)
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
+  const playbackSourceRef = useRef('playlist')
 
   useEffect(() => {
     if (toastNotification) {
@@ -654,8 +664,14 @@ export default function App() {
     setLyricsData(null)
     setLyricsLoading(false)
     setShowLyrics(false)
+    setCommandPaletteOpen(false)
+    playbackSourceRef.current = 'playlist'
     setToastNotification(null)
     setView('music')
+    if (queryClientRef.current) {
+      queryClientRef.current.cancelQueries()
+      queryClientRef.current.clear()
+    }
     if (audioRef.current) {
       audioRef.current.pause()
       audioRef.current.src = ''
@@ -1080,7 +1096,9 @@ export default function App() {
           device_type: DEVICE_INFO.deviceType,
           browser: DEVICE_INFO.browser,
           os: DEVICE_INFO.os,
-          duration: intervalSec
+          duration: intervalSec,
+          source_context: playbackSourceRef.current || 'playlist',
+          client_app: 'web'
         })
       }).catch(err => console.warn('[Stats] Failed report:', err));
     }, intervalSec * 1000);
@@ -1129,6 +1147,7 @@ export default function App() {
 
     if (isHandoff) {
       console.log('[SyncEffect] Authoritative transfer handoff targeting me, track:', syncState.trackId, 'pos:', syncState.positionMs);
+      playbackSourceRef.current = 'sync_handoff';
       setSyncState(prev => (prev?.isTransferHandoff ? { ...prev, isTransferHandoff: false } : prev));
     }
 
@@ -2911,8 +2930,9 @@ export default function App() {
     }
   }, []);
 
-  const handlePlayDiscoveredTracks = useCallback((tracksToPlay, startIndex = 0, shuffle = false) => {
+  const handlePlayDiscoveredTracks = useCallback((tracksToPlay, startIndex = 0, shuffle = false, sourceCtx = 'playlist') => {
     if (!tracksToPlay || tracksToPlay.length === 0) return;
+    playbackSourceRef.current = sourceCtx || 'playlist';
     let q = [...tracksToPlay];
     let startIdx = startIndex;
     if (shuffle) {
@@ -3014,26 +3034,72 @@ export default function App() {
     }
   }, [currentPlaylist]);
 
-  if (!token) return <Login onLogin={handleLogin} currentTheme={theme} onSelectTheme={setTheme} />
+  // Global Ctrl+K / Cmd+K / '/' shortcut for CommandPalette
+  useEffect(() => {
+    if (!token) return
+    const handleGlobalKeyDown = (e) => {
+      const tag = (e.target?.tagName || '').toUpperCase()
+      const isEditable = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setCommandPaletteOpen(prev => !prev)
+      } else if (e.key === '/' && !isEditable && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault()
+        setCommandPaletteOpen(true)
+      }
+    }
+    window.addEventListener('keydown', handleGlobalKeyDown)
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown)
+  }, [token])
+
+  const handlePlayFromCommandPalette = useCallback((track, startSec = 0, sourceCtx = 'search') => {
+    if (!track) return
+    playbackSourceRef.current = sourceCtx || 'search'
+    setQueue([track])
+    setCurrentIndex(0)
+    internalPlayTrack(track, 0, true)
+    if (startSec > 0 && audioRef.current) {
+      const audio = audioRef.current
+      const applyJump = () => {
+        try {
+          audio.currentTime = startSec
+        } catch {}
+      }
+      if (audio.readyState >= 1) {
+        applyJump()
+      } else {
+        audio.addEventListener('loadedmetadata', applyJump, { once: true })
+      }
+    }
+  }, [internalPlayTrack])
+
+  if (!token) return (
+    <QueryClientProvider client={queryClientRef.current}>
+      <Login onLogin={handleLogin} currentTheme={theme} onSelectTheme={setTheme} />
+    </QueryClientProvider>
+  )
 
   if (view === 'admin') {
     return (
-      <Suspense fallback={<div className="loading-state" style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center' }}><div className="spinner" /></div>}>
-        <AdminDashboard
-          token={token}
-          playlists={playlists}
-          onBackToPlayer={() => handleViewChange('music')}
-          onLogout={handleLogout}
-          theme={theme}
-          setTheme={setTheme}
-          onCycleTheme={cycleTheme}
-          ThemeIcon={ThemeIcon}
-        />
-      </Suspense>
+      <QueryClientProvider client={queryClientRef.current}>
+        <Suspense fallback={<div className="loading-state" style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center' }}><div className="spinner" /></div>}>
+          <AdminDashboard
+            token={token}
+            playlists={playlists}
+            onBackToPlayer={() => handleViewChange('music')}
+            onLogout={handleLogout}
+            theme={theme}
+            setTheme={setTheme}
+            onCycleTheme={cycleTheme}
+            ThemeIcon={ThemeIcon}
+          />
+        </Suspense>
+      </QueryClientProvider>
     )
   }
 
   return (
+    <QueryClientProvider client={queryClientRef.current}>
     <div className={`app ${sidebarCollapsed ? 'sidebar-collapsed' : ''} ${currentTrack ? 'has-player' : ''}`}>
       <audio
         ref={audioRef}
@@ -3098,6 +3164,7 @@ export default function App() {
             onOpenDevices={handleOpenDevices}
             deviceCount={devices.length}
             onOpenMobileMenu={() => setMobileMenuOpen(true)}
+            onOpenCommandPalette={() => setCommandPaletteOpen(true)}
           />
 
           {connectionStatus && (
@@ -3210,11 +3277,11 @@ export default function App() {
                 currentTrack={currentTrack}
                 isPlaying={isPlaying}
                 onPlayTrack={(track, idx, tracks) => {
-                  handlePlayDiscoveredTracks(tracks, idx, false);
+                  handlePlayDiscoveredTracks(tracks, idx, false, 'artist');
                 }}
                 onTogglePlay={togglePlay}
-                onPlayAll={(tracks) => handlePlayDiscoveredTracks(tracks, 0, false)}
-                onShuffle={(tracks) => handlePlayDiscoveredTracks(tracks, 0, true)}
+                onPlayAll={(tracks) => handlePlayDiscoveredTracks(tracks, 0, false, 'artist')}
+                onShuffle={(tracks) => handlePlayDiscoveredTracks(tracks, 0, true, 'artist')}
                 favorites={favorites}
                 onToggleFavorite={toggleFavorite}
                 onAddToPlaylist={(t) => setAddToPlaylistTrack(t)}
@@ -3235,6 +3302,7 @@ export default function App() {
                 stats={userStats}
                 loading={statsLoading}
                 onPlayTrack={(track, pl, trackQueue) => {
+                  playbackSourceRef.current = 'home'
                   const mappedQueue = (trackQueue || []).map((t, i) => ({
                     id: `${t.playlist || pl || 'Home'}-${i}`,
                     path: t.path,
@@ -3386,6 +3454,7 @@ export default function App() {
                     currentIndex={searchResults.findIndex(t => t.path === currentTrack?.path)}
                     isPlaying={isPlaying}
                     onPlayTrack={(track, idx) => {
+                      playbackSourceRef.current = 'search';
                       setQueue(searchResults);
                       setCurrentIndex(idx);
                       internalPlayTrack(track, idx);
@@ -3579,6 +3648,22 @@ export default function App() {
           </button>
         </div>
       )}
+
+      <CommandPalette
+        isOpen={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        token={token}
+        username={username}
+        playlists={playlists}
+        trackMetadata={trackMetadata}
+        favorites={favorites}
+        savedArtists={savedArtists}
+        discoverPlaylists={discoverPlaylists}
+        onPlayTrack={handlePlayFromCommandPalette}
+        onSelectArtist={handleSelectArtist}
+        onSelectPlaylist={handleSidebarSelect}
+      />
     </div>
+    </QueryClientProvider>
   )
 }

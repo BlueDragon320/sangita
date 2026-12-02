@@ -1,6 +1,7 @@
 /**
  * Sangita Unified Search & Ranking Engine
- * Implements the 6-tier ranking specification across Web and Android.
+ * Implements the 6-tier ranking specification across Web and Android,
+ * plus multilingual transliteration folding and bounded Levenshtein typo fallback.
  */
 
 /**
@@ -30,6 +31,83 @@ export function tokenizeSearchText(text) {
 }
 
 /**
+ * Applies Indic-to-Latin phonetic transliteration folding on normalized text:
+ * - aa -> a, ee -> i, oo -> u
+ * - ph -> f, kh -> k, gh -> g, sh -> s
+ * - iya -> ia (handles kesariya <-> kesaria)
+ */
+export function foldTransliteration(text) {
+  const norm = normalizeSearchText(text);
+  if (!norm) return '';
+  return norm
+    .replace(/aa/g, 'a')
+    .replace(/ee/g, 'i')
+    .replace(/oo/g, 'u')
+    .replace(/ph/g, 'f')
+    .replace(/kh/g, 'k')
+    .replace(/gh/g, 'g')
+    .replace(/sh/g, 's')
+    .replace(/iya\b/g, 'ia');
+}
+
+/**
+ * Strips all whitespace from transliteration-folded text for compound matching
+ * (e.g., "tum hi ho" <-> "tumhiho").
+ */
+export function foldCompoundText(text) {
+  return foldTransliteration(text).replace(/\s+/g, '');
+}
+
+/**
+ * Computes bounded Levenshtein distance between two strings, returning Infinity
+ * if the edit distance exceeds maxDist.
+ */
+export function boundedLevenshtein(a, b, maxDist = 2) {
+  if (a === b) return 0;
+  if (!a || !b) return Math.max(a.length, b.length) <= maxDist ? Math.max(a.length, b.length) : Infinity;
+  const lenA = a.length;
+  const lenB = b.length;
+  if (Math.abs(lenA - lenB) > maxDist) return Infinity;
+
+  let prev = new Array(lenB + 1);
+  let curr = new Array(lenB + 1);
+  for (let j = 0; j <= lenB; j++) prev[j] = j;
+
+  for (let i = 1; i <= lenA; i++) {
+    curr[0] = i;
+    let rowMin = curr[0];
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= lenB; j++) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      const val = Math.min(
+        prev[j] + 1,
+        curr[j - 1] + 1,
+        prev[j - 1] + cost
+      );
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) return Infinity;
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+
+  return prev[lenB] <= maxDist ? prev[lenB] : Infinity;
+}
+
+/**
+ * Checks if a query token fuzzy-matches a target token within bounded edit distance:
+ * - Requires token length >= 4
+ * - maxDist = 1 for 4..6 char tokens, 2 for 7+ char tokens
+ */
+export function fuzzyTokenMatch(qToken, tToken) {
+  if (!qToken || !tToken || qToken.length < 4 || tToken.length < 4) return false;
+  const maxDist = qToken.length >= 7 ? 2 : 1;
+  return boundedLevenshtein(qToken, tToken, maxDist) <= maxDist;
+}
+
+/**
  * Check if query tokens match target tokens in strictly ordered sequence as prefixes or exact matches.
  */
 function matchOrderedTokens(queryTokens, targetTokens) {
@@ -53,6 +131,69 @@ function matchOrderedTokens(queryTokens, targetTokens) {
   return true;
 }
 
+function matchTransliterationOrFuzzy(normQuery, queryTokens, normPrimary, primaryTokens, normArtist, artistTokens, otherFields) {
+  const foldedQuery = foldTransliteration(normQuery);
+  const foldedQueryCompound = foldedQuery.replace(/\s+/g, '');
+  const foldedQueryTokens = foldedQuery ? foldedQuery.split(' ').filter(Boolean) : [];
+
+  const checkFolded = (text) => {
+    if (!text) return false;
+    const folded = foldTransliteration(text);
+    if (!folded) return false;
+    if (folded === foldedQuery || folded.startsWith(foldedQuery)) return true;
+    const tokens = folded.split(' ').filter(Boolean);
+    if (tokens.some(t => t.startsWith(foldedQuery))) return true;
+    if (foldedQueryTokens.length > 1 && matchOrderedTokens(foldedQueryTokens, tokens)) return true;
+    if (foldedQueryCompound.length >= 4 && folded.replace(/\s+/g, '').includes(foldedQueryCompound)) return true;
+    return false;
+  };
+
+  if (checkFolded(normPrimary)) {
+    return { tier: 6, matchLength: normPrimary.length, matchType: 'transliteration' };
+  }
+  if (checkFolded(normArtist)) {
+    return { tier: 6, matchLength: normArtist.length, matchType: 'transliteration' };
+  }
+  for (const f of otherFields) {
+    if (checkFolded(f)) {
+      return { tier: 6, matchLength: String(f).length, matchType: 'transliteration' };
+    }
+  }
+
+  // Bounded Levenshtein fuzzy fallback for queries >= 4 characters
+  if (normQuery.length >= 4 && queryTokens.length > 0) {
+    const candidateTokens = [
+      ...primaryTokens,
+      ...artistTokens,
+      ...otherFields.flatMap(f => tokenizeSearchText(f))
+    ];
+    const foldedCandidates = candidateTokens.map(t => foldTransliteration(t));
+    const allTokensFuzzyMatched = queryTokens.every((qt, idx) => {
+      if (qt.length < 4) {
+        return candidateTokens.some(tt => tt.startsWith(qt));
+      }
+      const fqt = foldedQueryTokens[idx] || qt;
+      return candidateTokens.some((tt, tIdx) =>
+        tt.startsWith(qt) ||
+        fuzzyTokenMatch(qt, tt) ||
+        fuzzyTokenMatch(fqt, foldedCandidates[tIdx])
+      );
+    });
+    if (allTokensFuzzyMatched) {
+      return { tier: 6, matchLength: normPrimary.length, matchType: 'fuzzy' };
+    }
+    // Single compound word vs multi-word title (e.g. "tumhiho" vs "tum hi ho")
+    if (queryTokens.length === 1 && normPrimary) {
+      const compoundPrimary = foldCompoundText(normPrimary);
+      if (fuzzyTokenMatch(foldedQueryCompound, compoundPrimary)) {
+        return { tier: 6, matchLength: normPrimary.length, matchType: 'fuzzy' };
+      }
+    }
+  }
+
+  return null;
+}
+
 /**
  * Evaluates match tier for a query against a primary text (e.g. title)
  * and optional secondary metadata fields (artist, album, description, curator, etc.).
@@ -63,8 +204,8 @@ function matchOrderedTokens(queryTokens, targetTokens) {
  * Tier 3: Ordered token match on primary text (all query tokens match words in title in sequential order)
  * Tier 4: Contiguous substring match on primary text
  * Tier 5: Secondary match: Artist (exact, prefix, or ordered tokens on artist, or artist + title token combination)
- * Tier 6: Secondary match: Other metadata (album, description, curator, folder)
- * Returns { tier: number, primaryMatchLength: number } or null if no match.
+ * Tier 6: Secondary match: Other metadata (album, description, curator, folder), plus transliteration & bounded fuzzy fallback
+ * Returns { tier: number, matchLength: number } or null if no match.
  */
 export function rankMatch(query, primaryText, secondaryFields = {}) {
   const normQuery = normalizeSearchText(query);
@@ -166,7 +307,16 @@ export function rankMatch(query, primaryText, secondaryFields = {}) {
     }
   }
 
-  return null;
+  // 7. Transliteration folding & bounded Levenshtein typo fallback
+  return matchTransliterationOrFuzzy(
+    normQuery,
+    queryTokens,
+    normPrimary,
+    primaryTokens,
+    normArtist,
+    artistTokens,
+    otherFields
+  );
 }
 
 /**

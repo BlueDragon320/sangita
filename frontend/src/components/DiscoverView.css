@@ -1050,3 +1050,34 @@
   color: var(--text);
   outline: none;
 }
+
+
+.discover-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.discover-filter-chip {
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.14));
+  background: var(--surface, rgba(255, 255, 255, 0.04));
+  color: var(--text-sub, #a1a1aa);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.discover-filter-chip:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.discover-filter-chip.active {
+  background: var(--accent);
+  color: var(--btn-text, #051329);
+  border-color: var(--accent);
+}

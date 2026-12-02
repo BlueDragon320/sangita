@@ -1,4 +1,15 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react'
+import React, { useState, useEffect, useCallback, useRef } from 'react'
+import {
+  AreaChart,
+  Area,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  Brush,
+} from 'recharts'
+import ChartContainer from './ChartContainer.jsx'
+import { exportCsv, exportSvgToPng } from '../utils/exportUtils.js'
 
 function formatMinutes(mins) {
   if (!mins || mins <= 0) return '0m'
@@ -10,14 +21,30 @@ function formatMinutes(mins) {
   return m > 0 ? `${h}h ${m}m` : `${h}h`
 }
 
+function CustomTooltip({ active, payload }) {
+  if (!active || !payload || payload.length === 0) return null
+  const pt = payload[0]?.payload
+  if (!pt) return null
+  return (
+    <div className="graph-tooltip" style={{ position: 'static', transform: 'none' }}>
+      <div className="tooltip-title">{pt.full_label || pt.label}</div>
+      <div className="tooltip-stat">
+        <span className="tooltip-value">{formatMinutes(pt.minutes)}</span>
+        <span className="tooltip-plays">
+          ({pt.plays || 0} {pt.plays === 1 ? 'song' : 'songs'})
+        </span>
+      </div>
+    </div>
+  )
+}
+
 export default function ListeningGraph({ token }) {
   const [range, setRange] = useState('24h') // '24h' | '7d' | 'custom'
   const [data, setData] = useState([])
   const [totalSeconds, setTotalSeconds] = useState(0)
   const [loading, setLoading] = useState(false)
-  const [hoveredPoint, setHoveredPoint] = useState(null)
-  
-  // Custom Date Range
+  const chartWrapRef = useRef(null)
+
   const [customStart, setCustomStart] = useState(() => {
     const d = new Date()
     d.setDate(d.getDate() - 14)
@@ -41,7 +68,7 @@ export default function ListeningGraph({ token }) {
         url += `&start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`
       }
       const res = await fetch(url, {
-        headers: { 'Authorization': `Bearer ${token}` }
+        headers: { Authorization: `Bearer ${token}` }
       })
       if (res.ok) {
         const json = await res.json()
@@ -64,73 +91,20 @@ export default function ListeningGraph({ token }) {
     fetchHistory('custom', customStart, customEnd)
   }
 
-  // Calculate coordinates for SVG
-  const graphDimensions = useMemo(() => {
-    const width = 800
-    const height = 220
-    const padding = { top: 25, right: 30, bottom: 40, left: 50 }
-    const plotWidth = width - padding.left - padding.right
-    const plotHeight = height - padding.top - padding.bottom
+  const handleExportCsv = () => {
+    exportCsv(`listening-activity-${range}.csv`, data, [
+      { key: 'label', label: 'Label' },
+      { key: 'full_label', label: 'Period' },
+      { key: 'minutes', label: 'Minutes' },
+      { key: 'seconds', label: 'Seconds' },
+      { key: 'plays', label: 'Plays' },
+    ])
+  }
 
-    if (!data || data.length === 0) {
-      return { width, height, padding, plotWidth, plotHeight, points: [], maxMinutes: 60, pathD: '', areaD: '', yTicks: [] }
-    }
+  const handleExportPng = () => {
+    exportSvgToPng(chartWrapRef.current, `listening-activity-${range}.png`)
+  }
 
-    const maxVal = Math.max(...data.map(d => d.minutes || 0), 10)
-    // Round max up nicely to a multiple of 5 or 15 or 60
-    let maxMinutes = 15
-    if (maxVal <= 15) maxMinutes = 15
-    else if (maxVal <= 30) maxMinutes = 30
-    else if (maxVal <= 60) maxMinutes = 60
-    else if (maxVal <= 120) maxMinutes = 120
-    else maxMinutes = Math.ceil(maxVal / 60) * 60
-
-    const yTicks = [
-      0,
-      Math.round(maxMinutes * 0.33),
-      Math.round(maxMinutes * 0.66),
-      maxMinutes
-    ]
-
-    const points = data.map((d, index) => {
-      const x = padding.left + (index / Math.max(data.length - 1, 1)) * plotWidth
-      const yRatio = (d.minutes || 0) / maxMinutes
-      const y = padding.top + plotHeight - yRatio * plotHeight
-      return { ...d, x, y, index }
-    })
-
-    // Construct smooth or linear SVG Path
-    let pathD = ''
-    if (points.length > 0) {
-      pathD = `M ${points[0].x} ${points[0].y}`
-      for (let i = 1; i < points.length; i++) {
-        const prev = points[i - 1]
-        const curr = points[i]
-        const cX = (prev.x + curr.x) / 2
-        pathD += ` C ${cX} ${prev.y}, ${cX} ${curr.y}, ${curr.x} ${curr.y}`
-      }
-    }
-
-    const baselineY = padding.top + plotHeight
-    const areaD = points.length > 0
-      ? `${pathD} L ${points[points.length - 1].x} ${baselineY} L ${points[0].x} ${baselineY} Z`
-      : ''
-
-    return {
-      width,
-      height,
-      padding,
-      plotWidth,
-      plotHeight,
-      points,
-      maxMinutes,
-      pathD,
-      areaD,
-      yTicks
-    }
-  }, [data])
-
-  // Total listening display
   const totalMins = Math.round(totalSeconds / 60)
   const totalDisplay = formatMinutes(totalMins)
 
@@ -150,8 +124,7 @@ export default function ListeningGraph({ token }) {
           </p>
         </div>
 
-        {/* 3 Range Buttons */}
-        <div className="graph-controls">
+        <div className="graph-controls" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <div className="graph-btn-group">
             <button
               className={`btn-graph-filter ${range === '24h' ? 'active' : ''}`}
@@ -173,6 +146,28 @@ export default function ListeningGraph({ token }) {
               data-testid="graph-btn-custom"
             >
               Custom
+            </button>
+          </div>
+          <div className="graph-export-actions" style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              className="btn-graph-filter"
+              onClick={handleExportCsv}
+              disabled={!data.length}
+              title="Export listening activity to CSV"
+              data-testid="graph-export-csv"
+            >
+              CSV
+            </button>
+            <button
+              type="button"
+              className="btn-graph-filter"
+              onClick={handleExportPng}
+              disabled={!data.length}
+              title="Export chart to PNG"
+              data-testid="graph-export-png"
+            >
+              PNG
             </button>
           </div>
         </div>
@@ -207,8 +202,8 @@ export default function ListeningGraph({ token }) {
         </form>
       )}
 
-      {/* Chart Canvas / SVG */}
-      <div className="graph-svg-wrapper">
+      {/* Recharts Area Chart */}
+      <div className="graph-svg-wrapper" ref={chartWrapRef} data-testid="listening-graph-chart">
         {loading ? (
           <div className="graph-loading-overlay">
             <div className="spinner-sm" />
@@ -216,143 +211,50 @@ export default function ListeningGraph({ token }) {
           </div>
         ) : null}
 
-        <svg
-          viewBox={`0 0 ${graphDimensions.width} ${graphDimensions.height}`}
-          className="graph-svg"
-          preserveAspectRatio="none"
-        >
-          <defs>
-            <linearGradient id="graphGradient" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.10" />
-              <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.0" />
-            </linearGradient>
-          </defs>
-
-          {/* Horizontal Gridlines & Y-Axis Labels */}
-          {graphDimensions.yTicks.map((val, i) => {
-            const y = graphDimensions.padding.top + graphDimensions.plotHeight - (val / graphDimensions.maxMinutes) * graphDimensions.plotHeight
-            return (
-              <g key={i} className="grid-line-group">
-                <line
-                  x1={graphDimensions.padding.left}
-                  y1={y}
-                  x2={graphDimensions.width - graphDimensions.padding.right}
-                  y2={y}
-                  stroke="var(--border, rgba(255,255,255,0.08))"
-                  strokeDasharray={val === 0 ? 'none' : '3 3'}
-                  strokeWidth="1"
-                />
-                <text
-                  x={graphDimensions.padding.left - 10}
-                  y={y + 4}
-                  textAnchor="end"
-                  className="graph-y-label"
-                >
-                  {formatMinutes(val)}
-                </text>
-              </g>
-            )
-          })}
-
-          {/* Area Fill */}
-          {graphDimensions.areaD && (
-            <path
-              d={graphDimensions.areaD}
-              fill="url(#graphGradient)"
+        <ChartContainer height={230}>
+          <AreaChart data={data} margin={{ top: 14, right: 20, left: 0, bottom: 6 }}>
+            <defs>
+              <linearGradient id="listeningGraphGrad" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="5%" stopColor="var(--accent)" stopOpacity={0.35} />
+                <stop offset="95%" stopColor="var(--accent)" stopOpacity={0.0} />
+              </linearGradient>
+            </defs>
+            <CartesianGrid strokeDasharray="3 3" stroke="var(--border, rgba(255,255,255,0.08))" vertical={false} />
+            <XAxis
+              dataKey="label"
+              tick={{ fill: 'var(--text-dim, #94a3b8)', fontSize: 11 }}
+              axisLine={false}
+              tickLine={false}
             />
-          )}
-
-          {/* Line Stroke */}
-          {graphDimensions.pathD && (
-            <path
-              d={graphDimensions.pathD}
-              fill="none"
+            <YAxis
+              tickFormatter={(v) => formatMinutes(v)}
+              tick={{ fill: 'var(--text-dim, #94a3b8)', fontSize: 11 }}
+              axisLine={false}
+              tickLine={false}
+              width={48}
+            />
+            <Tooltip content={<CustomTooltip />} />
+            <Area
+              type="monotone"
+              dataKey="minutes"
+              name="Listening Time"
               stroke="var(--accent)"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
+              strokeWidth={2}
+              fill="url(#listeningGraphGrad)"
+              isAnimationActive={false}
+              activeDot={{ r: 5, fill: 'var(--text)', stroke: 'var(--accent)', strokeWidth: 2 }}
             />
-          )}
-
-          {/* Interactive Hover Vertical Line */}
-          {hoveredPoint && (
-            <line
-              x1={hoveredPoint.x}
-              y1={graphDimensions.padding.top}
-              x2={hoveredPoint.x}
-              y2={graphDimensions.padding.top + graphDimensions.plotHeight}
-              stroke="var(--text-sub, #A0AEC0)"
-              strokeDasharray="2 2"
-              strokeWidth="1.5"
-            />
-          )}
-
-          {/* Data Points */}
-          {graphDimensions.points.map((p, idx) => {
-            const isHovered = hoveredPoint?.index === idx
-            const isVisibleTick =
-              range === '24h' ? idx % 3 === 0 || idx === graphDimensions.points.length - 1 :
-              range === '7d' ? true :
-              idx % Math.ceil(graphDimensions.points.length / 7) === 0 || idx === graphDimensions.points.length - 1
-
-            return (
-              <g key={idx} className="graph-point-group">
-                {/* Invisible large hover hit target */}
-                <circle
-                  cx={p.x}
-                  cy={p.y}
-                  r="14"
-                  fill="transparent"
-                  className="graph-hit-target"
-                  onMouseEnter={() => setHoveredPoint(p)}
-                  onMouseLeave={() => setHoveredPoint(null)}
-                />
-
-                {/* Visible Data Dot */}
-                {(p.minutes > 0 || isHovered) && (
-                  <circle
-                    cx={p.x}
-                    cy={p.y}
-                    r={isHovered ? 5 : 3}
-                    fill={isHovered ? "var(--text)" : "var(--accent)"}
-                    stroke="var(--bg)"
-                    strokeWidth="2"
-                    className="graph-point-dot"
-                  />
-                )}
-
-                {/* X-Axis Label */}
-                {isVisibleTick && (
-                  <text
-                    x={p.x}
-                    y={graphDimensions.height - 12}
-                    textAnchor="middle"
-                    className="graph-x-label"
-                  >
-                    {p.label}
-                  </text>
-                )}
-              </g>
-            )
-          })}
-        </svg>
-
-        {/* Hover Tooltip Card */}
-        {hoveredPoint && (
-          <div
-            className="graph-tooltip"
-            style={{
-              left: `${(hoveredPoint.x / graphDimensions.width) * 100}%`,
-              top: `${Math.max(hoveredPoint.y - 15, 20)}px`,
-            }}
-          >
-            <div className="tooltip-title">{hoveredPoint.full_label || hoveredPoint.label}</div>
-            <div className="tooltip-stat">
-              <span className="tooltip-value">{formatMinutes(hoveredPoint.minutes)}</span>
-              <span className="tooltip-plays">({hoveredPoint.plays || 0} {hoveredPoint.plays === 1 ? 'song' : 'songs'})</span>
-            </div>
-          </div>
-        )}
+            {data.length > 10 && (
+              <Brush
+                dataKey="label"
+                height={20}
+                stroke="var(--accent)"
+                fill="var(--surface, #111)"
+                travellerWidth={8}
+              />
+            )}
+          </AreaChart>
+        </ChartContainer>
       </div>
     </div>
   )

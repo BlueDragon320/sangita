@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import './DiscoverView.css'
 import {
   matchIndividualLetters,
@@ -6,395 +7,19 @@ import {
   compareSearchResults,
   normalizeSearchText
 } from '../utils/searchEngine.js'
+import DiscoverSongRow from './discover/DiscoverSongRow.jsx'
+import {
+  ArtistAvatar,
+  PlaylistThumb,
+  DiscoverArtistCard,
+  DiscoverPlaylistCard,
+  isPlaylistName,
+  isArtistName
+} from './discover/DiscoverCards.jsx'
 
-export { matchIndividualLetters }
+export { matchIndividualLetters, ArtistAvatar, PlaylistThumb, isPlaylistName, isArtistName }
 
-function strHue(str) {
-  let h = 0
-  for (const c of (str || '')) h = (h * 31 + c.charCodeAt(0)) | 0
-  return Math.abs(h) % 360
-}
-
-function formatDuration(sec) {
-  if (!sec || isNaN(sec) || sec <= 0) return ''
-  const m = Math.floor(sec / 60)
-  const s = Math.floor(sec % 60)
-  return `${m}:${s.toString().padStart(2, '0')}`
-}
-
-export function isPlaylistName(name) {
-  if (name === 'Favorites' || name === 'Library') return true
-  const lower = (name || '').toLowerCase()
-  return (
-    lower.includes('playlist') ||
-    lower.includes('movie') ||
-    lower.includes('songs') ||
-    lower.includes('chill') ||
-    lower.includes('top 50') ||
-    lower.includes('driver') ||
-    lower.includes('soundtrack') ||
-    lower.includes('party') ||
-    lower.includes('collection') ||
-    lower.includes('music from')
-  )
-}
-
-export function isArtistName(name) {
-  return !isPlaylistName(name)
-}
-
-export function ArtistAvatar({ artist, token }) {
-  const [imgErr, setImgErr] = useState(false)
-  const coverUrl = artist?.image_url || (artist?.first_track_path
-    ? `/api/cover/${artist.first_track_path.split('/').map(encodeURIComponent).join('/')}?token=${encodeURIComponent(token || '')}&v=2`
-    : artist?.name
-    ? `/api/cover/${encodeURIComponent(artist.name)}?token=${encodeURIComponent(token || '')}&v=2`
-    : null)
-
-  const hue = strHue(artist?.name || 'Artist')
-
-  if (!imgErr && coverUrl && token) {
-    return (
-      <div className="discover-artist-avatar-wrap">
-        <img
-          src={coverUrl}
-          alt={artist?.name || 'Artist'}
-          onError={() => setImgErr(true)}
-          className="discover-artist-avatar-img"
-          data-testid="artist-avatar"
-        />
-      </div>
-    )
-  }
-
-  return (
-    <div
-      className="discover-artist-avatar-wrap"
-      style={{
-        background: `linear-gradient(135deg, hsl(${hue}, 60%, 35%), hsl(${(hue + 45) % 360}, 55%, 20%))`
-      }}
-      data-testid="artist-avatar"
-    >
-      <div className="discover-artist-avatar-fallback">
-        {(artist?.name || 'A').slice(0, 1).toUpperCase()}
-      </div>
-    </div>
-  )
-}
-
-export function PlaylistThumb({ playlist, token }) {
-  const [imgErr, setImgErr] = useState(false)
-  const firstTrack = playlist?.first_track_path || (Array.isArray(playlist?.tracks) ? (typeof playlist.tracks[0] === 'string' ? playlist.tracks[0] : playlist.tracks[0]?.path) : null)
-  const coverUrl = playlist?.image_url || (firstTrack
-    ? `/api/cover/${firstTrack.split('/').map(encodeURIComponent).join('/')}?token=${encodeURIComponent(token || '')}&v=2`
-    : playlist?.name
-    ? `/api/cover/${encodeURIComponent(playlist.name)}?token=${encodeURIComponent(token || '')}&v=2`
-    : null)
-
-  const hue = strHue(playlist?.name || 'Playlist')
-
-  if (!imgErr && coverUrl && token) {
-    return (
-      <div className="discover-playlist-thumb-wrap">
-        <img
-          src={coverUrl}
-          alt={playlist?.name || 'Playlist'}
-          onError={() => setImgErr(true)}
-          className="discover-playlist-thumb-img"
-        />
-      </div>
-    )
-  }
-
-  return (
-    <div
-      className="discover-playlist-thumb-wrap"
-      style={{
-        background: `linear-gradient(135deg, hsl(${hue}, 55%, 28%), hsl(${(hue + 50) % 360}, 50%, 15%))`
-      }}
-    >
-      <div className="discover-playlist-thumb-fallback">
-        <svg viewBox="0 0 24 24" width="32" height="32" fill="var(--accent)">
-          <path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z" />
-        </svg>
-      </div>
-    </div>
-  )
-}
-
-function SongThumb({ track, token }) {
-  const [imgErr, setImgErr] = useState(false)
-  const trackPath = track?.path || ''
-  const coverUrl = !imgErr && trackPath && token
-    ? `/api/cover/${trackPath.split('/').map(encodeURIComponent).join('/')}?token=${encodeURIComponent(token)}&v=2`
-    : null
-  const hue = strHue(track?.title || track?.name || 'Song')
-
-  if (coverUrl) {
-    return (
-      <div className="discover-song-thumb">
-        <img
-          src={coverUrl}
-          alt=""
-          onError={() => setImgErr(true)}
-          className="discover-song-thumb-img"
-          data-testid="song-thumbnail"
-        />
-      </div>
-    )
-  }
-
-  return (
-    <div
-      className="discover-song-thumb discover-song-thumb-fallback"
-      style={{
-        background: `linear-gradient(135deg, hsl(${hue}, 55%, 30%), hsl(${(hue + 40) % 360}, 50%, 15%))`
-      }}
-      aria-hidden="true"
-      data-testid="song-thumbnail"
-    >
-      <svg viewBox="0 0 24 24" width="18" height="18" fill="var(--accent, currentColor)">
-        <path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z" />
-      </svg>
-    </div>
-  )
-}
-
-function DiscoverSongRow({
-  song,
-  idx,
-  token,
-  onPlayTracks,
-  onToggleSaveTrack,
-  onAddToPlaylist,
-  onToggleFavorite,
-  favorites = [],
-  savedTracks = [],
-  onDownloadTrack
-}) {
-  const [isMenuOpen, setIsMenuOpen] = useState(false)
-  const menuRef = useRef(null)
-  const moreBtnRef = useRef(null)
-
-  const isFav = Array.isArray(favorites) && favorites.some(f => (typeof f === 'string' ? f : f?.path) === song.path)
-  const isSaved = Array.isArray(savedTracks) && savedTracks.some(t => (typeof t === 'string' ? t : t?.path) === song.path)
-
-  const handlePlay = (e) => {
-    if (e) e.stopPropagation()
-    if (onPlayTracks) {
-      onPlayTracks([song], 0, false)
-    }
-  }
-
-  useEffect(() => {
-    if (!isMenuOpen) return
-    const handleClickOutside = (e) => {
-      if (
-        menuRef.current &&
-        !menuRef.current.contains(e.target) &&
-        moreBtnRef.current &&
-        !moreBtnRef.current.contains(e.target)
-      ) {
-        setIsMenuOpen(false)
-      }
-    }
-    const handleKeyDown = (e) => {
-      if (e.key === 'Escape') {
-        setIsMenuOpen(false)
-        moreBtnRef.current?.focus()
-      }
-    }
-    document.addEventListener('pointerdown', handleClickOutside)
-    document.addEventListener('keydown', handleKeyDown)
-    return () => {
-      document.removeEventListener('pointerdown', handleClickOutside)
-      document.removeEventListener('keydown', handleKeyDown)
-    }
-  }, [isMenuOpen])
-
-  const handleDownload = (e) => {
-    e.stopPropagation()
-    setIsMenuOpen(false)
-    if (onDownloadTrack) {
-      onDownloadTrack(song)
-    } else {
-      try {
-        const a = document.createElement('a')
-        a.href = `/api/stream/${encodeURIComponent(song.path)}?token=${encodeURIComponent(token || '')}`
-        a.download = song.title || song.name || 'track'
-        document.body.appendChild(a)
-        a.click()
-        document.body.removeChild(a)
-      } catch {}
-    }
-  }
-
-  return (
-    <div
-      className="discover-song-row"
-      role="button"
-      tabIndex={0}
-      onClick={handlePlay}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault()
-          handlePlay(e)
-        }
-      }}
-      data-testid={`discover-song-row-${song.id || song.path}`}
-      aria-label={`Play ${song.title || song.name} by ${song.artist}`}
-    >
-      <div className="discover-song-main">
-        <div className="discover-song-cover-container">
-          <SongThumb track={song} token={token} />
-          <button
-            type="button"
-            className="discover-song-play-btn"
-            onClick={handlePlay}
-            aria-label={`Play ${song.title || song.name}`}
-            title={`Play ${song.title || song.name}`}
-            data-testid="song-play-btn"
-          >
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
-              <path d="M8 5v14l11-7z" />
-            </svg>
-          </button>
-        </div>
-
-        <div className="discover-song-meta">
-          <span className="discover-song-title" title={song.title || song.name} data-testid="song-title">
-            {song.title || song.name}
-          </span>
-          <span className="discover-song-artist" title={song.artist} data-testid="song-artist">
-            {song.artist}
-          </span>
-        </div>
-      </div>
-
-      {song.album && (
-        <div className="discover-song-album" title={song.album} data-testid="song-album">
-          {song.album}
-        </div>
-      )}
-
-      {song.duration > 0 && (
-        <div className="discover-song-duration" data-testid="song-duration">
-          {formatDuration(song.duration)}
-        </div>
-      )}
-
-      <div className="discover-song-actions" onClick={(e) => e.stopPropagation()}>
-        {onToggleFavorite && (
-          <button
-            type="button"
-            className={`discover-song-action-btn ${isFav ? 'active' : ''}`}
-            onClick={(e) => {
-              e.stopPropagation()
-              onToggleFavorite(song)
-            }}
-            aria-label={isFav ? "Remove from favorites" : "Add to favorites"}
-            title={isFav ? "Remove from favorites" : "Add to favorites"}
-            data-testid="song-fav-btn"
-          >
-            <svg viewBox="0 0 24 24" width="16" height="16" fill={isFav ? "var(--red, #EF4444)" : "none"} stroke={isFav ? "var(--red, #EF4444)" : "currentColor"} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" />
-            </svg>
-          </button>
-        )}
-
-        <button
-          type="button"
-          ref={moreBtnRef}
-          className="discover-song-more-btn"
-          onClick={(e) => {
-            e.stopPropagation()
-            setIsMenuOpen(prev => !prev)
-          }}
-          aria-label={`More actions for ${song.title || song.name}`}
-          aria-haspopup="menu"
-          aria-expanded={isMenuOpen}
-          data-testid="song-more-btn"
-        >
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
-            <circle cx="12" cy="5" r="2" />
-            <circle cx="12" cy="12" r="2" />
-            <circle cx="12" cy="19" r="2" />
-          </svg>
-        </button>
-
-        {isMenuOpen && (
-          <div
-            ref={menuRef}
-            className="discover-song-menu"
-            role="menu"
-            aria-label={`Actions for ${song.title || song.name}`}
-            data-testid="song-action-menu"
-          >
-            <button
-              type="button"
-              role="menuitem"
-              className="discover-song-menu-item"
-              onClick={handlePlay}
-            >
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor">
-                <path d="M8 5v14l11-7z" />
-              </svg>
-              <span>Play</span>
-            </button>
-
-            {onAddToPlaylist && (
-              <button
-                type="button"
-                role="menuitem"
-                className="discover-song-menu-item"
-                onClick={(e) => {
-                  e.stopPropagation()
-                  setIsMenuOpen(false)
-                  onAddToPlaylist(song)
-                }}
-              >
-                <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor">
-                  <path d="M14 10H2v2h12v-2zm0-4H2v2h12V6zm4 8v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zM2 16h8v-2H2v2z" />
-                </svg>
-                <span>Add to Playlist</span>
-              </button>
-            )}
-
-            {onToggleSaveTrack && (
-              <button
-                type="button"
-                role="menuitem"
-                className="discover-song-menu-item"
-                onClick={(e) => {
-                  e.stopPropagation()
-                  setIsMenuOpen(false)
-                  onToggleSaveTrack(song, !isSaved)
-                }}
-              >
-                <svg viewBox="0 0 24 24" width="15" height="15" fill={isSaved ? "currentColor" : "none"} stroke="currentColor" strokeWidth="2">
-                  <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
-                </svg>
-                <span>{isSaved ? "Remove from Library" : "Save to Library"}</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              role="menuitem"
-              className="discover-song-menu-item"
-              onClick={handleDownload}
-            >
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor">
-                <path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z" />
-              </svg>
-              <span>Download</span>
-            </button>
-          </div>
-        )}
-      </div>
-    </div>
-  )
-}
+const SONGS_VIRTUALIZATION_THRESHOLD = 50
 
 export default function DiscoverView({
   token,
@@ -420,6 +45,12 @@ export default function DiscoverView({
   onLogout
 }) {
   const [searchFilter, setSearchFilter] = useState('')
+  const [formatFilter, setFormatFilter] = useState('all') // 'all' | 'mp3' | 'm4a'
+  const [hasLyricsOnly, setHasLyricsOnly] = useState(false)
+  const [favoritesOnly, setFavoritesOnly] = useState(false)
+  const [unplayedOnly, setUnplayedOnly] = useState(false)
+  const [v2SearchSongs, setV2SearchSongs] = useState(null)
+
   const [v2Artists, setV2Artists] = useState([])
   const [v2Playlists, setV2Playlists] = useState([])
   const [savedPlaylists, setSavedPlaylists] = useState(new Set())
@@ -429,6 +60,7 @@ export default function DiscoverView({
   const activeTokenRef = useRef(token)
   activeTokenRef.current = token
   const abortControllerRef = useRef(null)
+  const songsScrollRef = useRef(null)
 
   // Fetch from /api/v2/artists and /api/v2/playlists?discover=true
   useEffect(() => {
@@ -531,7 +163,47 @@ export default function DiscoverView({
     }
   }, [propSavedArtists])
 
-  // Derive discoverable artists: Use v2Artists if present, otherwise extract from playlists & metadata
+  // Optional /api/v2/search enhancement (150ms debounced, graceful fallback to local ranking)
+  useEffect(() => {
+    const trimmed = searchFilter.trim()
+    if (!trimmed && formatFilter === 'all' && !hasLyricsOnly && !favoritesOnly && !unplayedOnly) {
+      setV2SearchSongs(null)
+      return
+    }
+    if (!token || !trimmed) {
+      setV2SearchSongs(null)
+      return
+    }
+    const controller = new AbortController()
+    const timer = setTimeout(async () => {
+      try {
+        const params = new URLSearchParams({ q: trimmed, types: 'track', limit: '50' })
+        if (formatFilter !== 'all') params.set('format', formatFilter)
+        if (hasLyricsOnly) params.set('has_lyrics', 'true')
+        if (favoritesOnly) params.set('favorites', 'true')
+        if (unplayedOnly) params.set('unplayed', 'true')
+        const res = await fetch(`/api/v2/search?${params.toString()}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal
+        })
+        if (!res.ok) return
+        const data = await res.json()
+        const serverTracks = data?.tracks || data?.results?.tracks
+        if (Array.isArray(serverTracks) && serverTracks.length > 0 && !controller.signal.aborted) {
+          setV2SearchSongs(serverTracks)
+        }
+      } catch {
+        // Ignore network/abort errors; local ranking remains active
+      }
+    }, 150)
+
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [searchFilter, formatFilter, hasLyricsOnly, favoritesOnly, unplayedOnly, token])
+
+  // Derive discoverable artists
   const discoverableArtists = useMemo(() => {
     if (v2Artists.length > 0) {
       return v2Artists.map((a, idx) => ({
@@ -544,10 +216,7 @@ export default function DiscoverView({
       }))
     }
 
-    // Fallback: derive from library playlists and metadata
     const artistsMap = new Map()
-
-    // 1. Folders that classify as artists
     Object.entries(playlists).forEach(([folderName, paths]) => {
       if (folderName === 'Favorites' || folderName === 'Library') return
       if (isArtistName(folderName)) {
@@ -563,7 +232,6 @@ export default function DiscoverView({
       }
     })
 
-    // 2. Artists from track metadata
     Object.entries(trackMetadata).forEach(([path, meta]) => {
       if (meta?.artist && meta.artist.trim()) {
         const artName = meta.artist.trim()
@@ -588,56 +256,32 @@ export default function DiscoverView({
     return Array.from(artistsMap.values()).sort((a, b) => a.name.localeCompare(b.name))
   }, [v2Artists, playlists, trackMetadata])
 
-  // Derive discoverable Shared Playlists (individually granted private playlists)
+  const normalizePlaylistCard = (p, idx, prefix) => ({
+    ...p,
+    id: p.id || `${prefix}-${idx}`,
+    title: p.title || p.name || 'Untitled Playlist',
+    name: p.title || p.name || 'Untitled Playlist',
+    owner: p.owner || p.curator || p.username || 'admin',
+    curator: p.curator || p.owner || p.username || 'admin',
+    visibility: p.visibility || (p.is_public ? 'public' : 'private'),
+    description: (p.description && !p.description.startsWith('Folder playlist for ')) ? p.description : '',
+    is_saved: Boolean(p.is_saved),
+    track_count: p.track_count ?? (Array.isArray(p.tracks) ? p.tracks.length : 0),
+    first_track_path: p.first_track_path || (Array.isArray(p.tracks) ? (typeof p.tracks[0] === 'string' ? p.tracks[0] : (p.tracks[0]?.track_path || p.tracks[0]?.path)) : null),
+    tracks: p.tracks || []
+  })
+
   const sharedPlaylists = useMemo(() => {
     const sharedFromV2 = v2Playlists.filter(p => !p.is_folder_playlist && (p.is_shared === true || p.is_granted === true))
-    if (sharedFromV2.length > 0) {
-      return sharedFromV2.map((p, idx) => ({
-        ...p,
-        id: p.id || `shared-pl-${idx}`,
-        title: p.title || p.name || 'Untitled Playlist',
-        name: p.title || p.name || 'Untitled Playlist',
-        owner: p.owner || p.curator || p.username || 'admin',
-        curator: p.curator || p.owner || p.username || 'admin',
-        visibility: p.visibility || 'private',
-        description: (p.description && !p.description.startsWith('Folder playlist for ')) ? p.description : '',
-        is_saved: Boolean(p.is_saved),
-        track_count: p.track_count ?? (Array.isArray(p.tracks) ? p.tracks.length : 0),
-        first_track_path: p.first_track_path || (Array.isArray(p.tracks) ? (typeof p.tracks[0] === 'string' ? p.tracks[0] : (p.tracks[0]?.track_path || p.tracks[0]?.path)) : null),
-        tracks: p.tracks || []
-      }))
-    }
-    return []
+    return sharedFromV2.map((p, idx) => normalizePlaylistCard(p, idx, 'shared-pl'))
   }, [v2Playlists])
 
-  // Derive discoverable Public Playlists
   const publicPlaylists = useMemo(() => {
-    // Check if v2Playlists contains public playlists (excluding shared private playlists)
     const publicFromV2 = v2Playlists.filter(p => !p.is_folder_playlist && (p.is_public === true || p.visibility === 'public') && !p.is_shared && !p.is_granted)
-    if (publicFromV2.length > 0) {
-      return publicFromV2.map((p, idx) => ({
-        ...p,
-        id: p.id || `public-pl-${idx}`,
-        title: p.title || p.name || 'Untitled Playlist',
-        name: p.title || p.name || 'Untitled Playlist',
-        owner: p.owner || p.curator || p.username || 'admin',
-        curator: p.curator || p.owner || p.username || 'admin',
-        visibility: p.visibility || (p.is_public ? 'public' : 'private'),
-        description: (p.description && !p.description.startsWith('Folder playlist for ')) ? p.description : '',
-        is_saved: Boolean(p.is_saved),
-        track_count: p.track_count ?? (Array.isArray(p.tracks) ? p.tracks.length : 0),
-        first_track_path: p.first_track_path || (Array.isArray(p.tracks) ? (typeof p.tracks[0] === 'string' ? p.tracks[0] : (p.tracks[0]?.track_path || p.tracks[0]?.path)) : null),
-        tracks: p.tracks || []
-      }))
-    }
-
-    // Default clean state if none defined or return empty array
-    return []
+    return publicFromV2.map((p, idx) => normalizePlaylistCard(p, idx, 'public-pl'))
   }, [v2Playlists])
 
-  // Derive Folder Playlists: Source folder collections classified as playlists
   const folderPlaylists = useMemo(() => {
-    // If v2Playlists explicitly lists folder collections
     const foldersFromV2 = v2Playlists.filter(p => p.is_folder_playlist || p.type === 'folder' || p.is_folder)
     if (foldersFromV2.length > 0) {
       return foldersFromV2.map((p, idx) => ({
@@ -649,14 +293,13 @@ export default function DiscoverView({
       }))
     }
 
-    // Fallback: top-level source folders in playlists classified as playlists
     const list = []
     Object.entries(playlists).forEach(([name, paths]) => {
       if (name === 'Favorites') return
       if (isPlaylistName(name)) {
         list.push({
           id: encodeURIComponent(name),
-          name: name,
+          name,
           track_count: paths.length,
           first_track_path: paths[0],
           tracks: paths
@@ -667,7 +310,6 @@ export default function DiscoverView({
     return list.sort((a, b) => a.name.localeCompare(b.name))
   }, [v2Playlists, playlists])
 
-  // Derive all discoverable songs from available sources
   const discoverableSongs = useMemo(() => {
     const songsMap = new Map()
 
@@ -678,8 +320,10 @@ export default function DiscoverView({
       let title = ''
       let artist = ''
       let album = ''
-      let duration = undefined
+      let duration
       let playlist = defaultPlaylist
+      let hasLyrics = false
+      let playCount = 0
 
       if (typeof track === 'string') {
         path = track
@@ -688,9 +332,11 @@ export default function DiscoverView({
         path = track.path || track.track_path || track.id || ''
         id = track.id || track.path || track.track_path || ''
         title = track.title || track.name || ''
-        artist = track.artist || ''
+        artist = track.artist || track.playlist || track.folder_name || ''
         album = track.album || ''
         duration = track.duration ?? track.total_seconds
+        hasLyrics = Boolean(track.has_lyrics)
+        playCount = track.plays ?? track.play_count ?? 0
         if (track.playlist) playlist = track.playlist
       }
 
@@ -703,9 +349,13 @@ export default function DiscoverView({
 
       const meta = trackMetadata[key] || trackMetadata[path] || {}
       const finalTitle = title || meta.title || meta.name || filename
-      const finalArtist = artist || meta.artist || defaultArtist || (isArtistName(defaultPlaylist) ? defaultPlaylist : '') || 'Unknown Artist'
+      const finalArtist = artist || meta.artist || meta.playlist || meta.folder_name || defaultArtist || (isArtistName(defaultPlaylist) ? defaultPlaylist : '') || 'Unknown Artist'
       const finalAlbum = album || meta.album || ''
       const finalDuration = duration ?? meta.duration ?? meta.total_seconds
+      const finalHasLyrics = hasLyrics || Boolean(meta.has_lyrics)
+      const finalPlayCount = playCount || (meta.plays ?? meta.play_count ?? 0)
+      const extMatch = (path || '').toLowerCase().match(/\.([a-z0-9]+)$/)
+      const format = (meta.format || (extMatch ? extMatch[1] : '')).toLowerCase()
 
       if (!songsMap.has(key)) {
         songsMap.set(key, {
@@ -716,70 +366,63 @@ export default function DiscoverView({
           artist: finalArtist,
           album: finalAlbum,
           duration: finalDuration,
-          playlist: playlist || meta.playlist || ''
+          playlist: playlist || meta.playlist || '',
+          has_lyrics: finalHasLyrics,
+          plays: finalPlayCount,
+          play_count: finalPlayCount,
+          format,
         })
       } else {
         const existing = songsMap.get(key)
         if ((!existing.artist || existing.artist === 'Unknown Artist') && finalArtist && finalArtist !== 'Unknown Artist') {
           existing.artist = finalArtist
         }
-        if (!existing.album && finalAlbum) {
-          existing.album = finalAlbum
-        }
-        if (existing.duration == null && finalDuration != null) {
-          existing.duration = finalDuration
-        }
-        if (!existing.playlist && playlist) {
-          existing.playlist = playlist
-        }
+        if (!existing.album && finalAlbum) existing.album = finalAlbum
+        if (existing.duration == null && finalDuration != null) existing.duration = finalDuration
+        if (!existing.playlist && playlist) existing.playlist = playlist
+        if (finalHasLyrics) existing.has_lyrics = true
       }
     }
 
-    // 1. Source: trackMetadata entries
     if (trackMetadata && typeof trackMetadata === 'object') {
       Object.entries(trackMetadata).forEach(([path, meta]) => {
         addOrMerge({ path, ...meta })
       })
     }
 
-    // 2. Source: playlists (library folders and playlists)
     if (playlists && typeof playlists === 'object') {
       Object.entries(playlists).forEach(([plName, tracks]) => {
         if (Array.isArray(tracks)) {
-          tracks.forEach(track => {
-            addOrMerge(track, plName)
-          })
+          tracks.forEach(track => addOrMerge(track, plName))
         }
       })
     }
 
-    // 3. Source: v2Artists (if they have tracks)
     if (Array.isArray(v2Artists)) {
       v2Artists.forEach(artistItem => {
         if (artistItem && Array.isArray(artistItem.tracks)) {
-          artistItem.tracks.forEach(track => {
-            addOrMerge(track, '', artistItem.name)
-          })
+          artistItem.tracks.forEach(track => addOrMerge(track, '', artistItem.name))
         }
       })
     }
 
-    // 4. Source: v2Playlists (if they have tracks)
     if (Array.isArray(v2Playlists)) {
       v2Playlists.forEach(playlistItem => {
         if (playlistItem && Array.isArray(playlistItem.tracks)) {
-          playlistItem.tracks.forEach(track => {
-            addOrMerge(track, playlistItem.title || playlistItem.name || '')
-          })
+          playlistItem.tracks.forEach(track => addOrMerge(track, playlistItem.title || playlistItem.name || ''))
         }
       })
     }
 
-    return Array.from(songsMap.values())
-  }, [trackMetadata, playlists, v2Artists, v2Playlists])
+    if (Array.isArray(v2SearchSongs)) {
+      v2SearchSongs.forEach(track => addOrMerge(track))
+    }
 
-  // Search filtering
+    return Array.from(songsMap.values())
+  }, [trackMetadata, playlists, v2Artists, v2Playlists, v2SearchSongs])
+
   const q = searchFilter.trim().toLowerCase()
+  const hasActiveFilterChip = formatFilter !== 'all' || hasLyricsOnly || favoritesOnly || unplayedOnly
 
   const filteredArtists = useMemo(() => {
     if (!q) return discoverableArtists
@@ -801,12 +444,12 @@ export default function DiscoverView({
     return matches
   }, [discoverableArtists, searchFilter, q])
 
-  const filteredSharedPlaylists = useMemo(() => {
-    if (!q) return sharedPlaylists
+  const filterPlaylistGroup = useCallback((list) => {
+    if (!q) return list
     const hasPlaylistKeyword = /\b(playlist|playlists)\b/i.test(searchFilter)
     const normQ = normalizeSearchText(searchFilter)
     const matches = []
-    for (const p of sharedPlaylists) {
+    for (const p of list) {
       const title = p.title || p.name || ''
       const rank = rankMatch(searchFilter, title, {
         curator: p.curator,
@@ -824,63 +467,46 @@ export default function DiscoverView({
     }
     matches.sort((a, b) => compareSearchResults(a, b, normQ))
     return matches
-  }, [sharedPlaylists, searchFilter, q])
+  }, [searchFilter, q])
 
-  const filteredPublicPlaylists = useMemo(() => {
-    if (!q) return publicPlaylists
-    const hasPlaylistKeyword = /\b(playlist|playlists)\b/i.test(searchFilter)
-    const normQ = normalizeSearchText(searchFilter)
-    const matches = []
-    for (const p of publicPlaylists) {
-      const title = p.title || p.name || ''
-      const rank = rankMatch(searchFilter, title, {
-        curator: p.curator,
-        description: p.description,
-        keyword: hasPlaylistKeyword ? 'playlist' : null
-      })
-      if (rank !== null) {
-        matches.push({
-          ...p,
-          matchTier: rank.tier,
-          matchTitle: title,
-          matchId: p.id || title
-        })
-      }
-    }
-    matches.sort((a, b) => compareSearchResults(a, b, normQ))
-    return matches
-  }, [publicPlaylists, searchFilter, q])
+  const filteredSharedPlaylists = useMemo(() => filterPlaylistGroup(sharedPlaylists), [sharedPlaylists, filterPlaylistGroup])
+  const filteredPublicPlaylists = useMemo(() => filterPlaylistGroup(publicPlaylists), [publicPlaylists, filterPlaylistGroup])
+  const filteredFolderPlaylists = useMemo(() => filterPlaylistGroup(folderPlaylists), [folderPlaylists, filterPlaylistGroup])
 
-  const filteredFolderPlaylists = useMemo(() => {
-    if (!q) return folderPlaylists
-    const hasPlaylistKeyword = /\b(playlist|playlists)\b/i.test(searchFilter)
-    const normQ = normalizeSearchText(searchFilter)
-    const matches = []
-    for (const p of folderPlaylists) {
-      const title = p.title || p.name || ''
-      const rank = rankMatch(searchFilter, title, {
-        keyword: hasPlaylistKeyword ? 'playlist' : null
-      })
-      if (rank !== null) {
-        matches.push({
-          ...p,
-          matchTier: rank.tier,
-          matchTitle: title,
-          matchId: p.id || title
-        })
-      }
-    }
-    matches.sort((a, b) => compareSearchResults(a, b, normQ))
-    return matches
-  }, [folderPlaylists, searchFilter, q])
+  const favPathSet = useMemo(() => {
+    const s = new Set()
+    ;(favorites || []).forEach(f => {
+      const p = typeof f === 'string' ? f : f?.path
+      if (p) s.add(p)
+    })
+    return s
+  }, [favorites])
 
   const filteredSongs = useMemo(() => {
-    if (!q) return []
+    if (!q && !hasActiveFilterChip) return []
     const hasSongKeyword = /\b(song|songs|track|tracks)\b/i.test(searchFilter)
     const normQ = normalizeSearchText(searchFilter)
     const matches = []
     for (const song of discoverableSongs) {
+      if (formatFilter !== 'all') {
+        const ext = song.format || (song.path || '').split('.').pop()?.toLowerCase()
+        if (ext !== formatFilter) continue
+      }
+      if (hasLyricsOnly && !song.has_lyrics) continue
+      if (favoritesOnly && !favPathSet.has(song.path)) continue
+      if (unplayedOnly && (song.plays ?? song.play_count ?? 0) > 0) continue
+
       const title = song.title || song.name || ''
+      if (!q) {
+        matches.push({
+          ...song,
+          matchTier: 1,
+          matchTitle: title,
+          matchId: song.path || song.id
+        })
+        continue
+      }
+
       const rank = rankMatch(searchFilter, title, {
         artist: song.artist,
         album: song.album,
@@ -898,9 +524,31 @@ export default function DiscoverView({
     }
     matches.sort((a, b) => compareSearchResults(a, b, normQ))
     return matches
-  }, [discoverableSongs, searchFilter, q])
+  }, [discoverableSongs, searchFilter, q, hasActiveFilterChip, formatFilter, hasLyricsOnly, favoritesOnly, unplayedOnly, favPathSet])
 
-  // Helper to map paths to playable track objects
+  const shouldVirtualizeSongs = filteredSongs.length >= SONGS_VIRTUALIZATION_THRESHOLD
+  const songsVirtualizer = useVirtualizer({
+    count: shouldVirtualizeSongs ? filteredSongs.length : 0,
+    getScrollElement: () => songsScrollRef.current,
+    estimateSize: () => 62,
+    overscan: 8,
+    initialRect: { width: 800, height: 500 },
+    observeElementRect: (instance, cb) => {
+      const el = instance.scrollElement
+      if (!el) return
+      const emit = () => {
+        const rect = el.getBoundingClientRect()
+        cb(rect.height > 0 ? { width: rect.width, height: rect.height } : { width: 800, height: 500 })
+      }
+      emit()
+      if (typeof ResizeObserver !== 'undefined') {
+        const ro = new ResizeObserver(emit)
+        ro.observe(el)
+        return () => ro.disconnect()
+      }
+    },
+  })
+
   const mapTracks = useCallback((playlistName, rawTracks = []) => {
     return rawTracks.map((item, idx) => {
       if (typeof item === 'object' && item.path) {
@@ -911,7 +559,7 @@ export default function DiscoverView({
       return {
         id: `${playlistName}-${idx}`,
         path: p,
-        name: name,
+        name,
         playlist: playlistName,
         artist: trackMetadata[p]?.artist || playlistName
       }
@@ -922,7 +570,7 @@ export default function DiscoverView({
     e.stopPropagation()
     const tracksToPlay = mapTracks(artist.name, artist.tracks)
     if (onPlayTracks) {
-      onPlayTracks(tracksToPlay, 0, false)
+      onPlayTracks(tracksToPlay, 0, false, 'artist')
     }
   }, [mapTracks, onPlayTracks])
 
@@ -930,7 +578,7 @@ export default function DiscoverView({
     e.stopPropagation()
     const tracksToPlay = mapTracks(pl.name, pl.tracks)
     if (onPlayTracks) {
-      onPlayTracks(tracksToPlay, 0, false)
+      onPlayTracks(tracksToPlay, 0, false, 'playlist')
     }
   }, [mapTracks, onPlayTracks])
 
@@ -947,9 +595,7 @@ export default function DiscoverView({
         const method = nextSaved ? 'POST' : 'DELETE'
         const res = await fetch(`/api/v2/playlists/${encodeURIComponent(pl.id)}/save`, {
           method,
-          headers: reqToken ? {
-            Authorization: `Bearer ${reqToken}`
-          } : {},
+          headers: reqToken ? { Authorization: `Bearer ${reqToken}` } : {},
           signal: reqSignal
         })
         if (activeTokenRef.current !== reqToken || reqSignal?.aborted) return
@@ -1010,9 +656,7 @@ export default function DiscoverView({
         const method = nextSaved ? 'POST' : 'DELETE'
         const response = await fetch(`/api/v2/artists/${encodeURIComponent(artist.id)}/save`, {
           method,
-          headers: reqToken ? {
-            Authorization: `Bearer ${reqToken}`
-          } : {},
+          headers: reqToken ? { Authorization: `Bearer ${reqToken}` } : {},
           signal: reqSignal
         })
         if (activeTokenRef.current !== reqToken || reqSignal?.aborted) return
@@ -1041,11 +685,8 @@ export default function DiscoverView({
 
     setSavedArtists(prev => {
       const next = new Set(prev)
-      if (nextSaved) {
-        next.add(artistKey)
-      } else {
-        next.delete(artistKey)
-      }
+      if (nextSaved) next.add(artistKey)
+      else next.delete(artistKey)
       return next
     })
 
@@ -1061,6 +702,14 @@ export default function DiscoverView({
       handler(artist, nextSaved)
     }
   }, [token, savedArtists, onToggleSaveArtist, onSaveArtist, onSavePlaylist, onToggleSave, onLogout])
+
+  const clearAllFilters = () => {
+    setSearchFilter('')
+    setFormatFilter('all')
+    setHasLyricsOnly(false)
+    setFavoritesOnly(false)
+    setUnplayedOnly(false)
+  }
 
   return (
     <div className="discover-view" data-testid="discover-view">
@@ -1100,6 +749,49 @@ export default function DiscoverView({
             </button>
           )}
         </div>
+
+        {/* Interactive Filter Chips */}
+        <div className="discover-filter-chips" role="group" aria-label="Catalog filters" data-testid="discover-filter-chips">
+          {['all', 'mp3', 'm4a'].map((fmt) => (
+            <button
+              key={fmt}
+              type="button"
+              className={`discover-filter-chip ${formatFilter === fmt ? 'active' : ''}`}
+              onClick={() => setFormatFilter(fmt)}
+              data-testid={`discover-chip-format-${fmt}`}
+              aria-pressed={formatFilter === fmt}
+            >
+              {fmt === 'all' ? 'All Formats' : fmt.toUpperCase()}
+            </button>
+          ))}
+          <button
+            type="button"
+            className={`discover-filter-chip ${hasLyricsOnly ? 'active' : ''}`}
+            onClick={() => setHasLyricsOnly(v => !v)}
+            data-testid="discover-chip-lyrics"
+            aria-pressed={hasLyricsOnly}
+          >
+            Has Synced Lyrics
+          </button>
+          <button
+            type="button"
+            className={`discover-filter-chip ${favoritesOnly ? 'active' : ''}`}
+            onClick={() => setFavoritesOnly(v => !v)}
+            data-testid="discover-chip-favorites"
+            aria-pressed={favoritesOnly}
+          >
+            Favorites Only
+          </button>
+          <button
+            type="button"
+            className={`discover-filter-chip ${unplayedOnly ? 'active' : ''}`}
+            onClick={() => setUnplayedOnly(v => !v)}
+            data-testid="discover-chip-unplayed"
+            aria-pressed={unplayedOnly}
+          >
+            Unplayed
+          </button>
+        </div>
       </div>
 
       {/* Empty Search Result Consolidator or Catalog Sections */}
@@ -1118,7 +810,7 @@ export default function DiscoverView({
           <button
             type="button"
             className="discover-clear-search-cta"
-            onClick={() => setSearchFilter('')}
+            onClick={clearAllFilters}
             data-testid="discover-empty-clear-btn"
           >
             Clear search
@@ -1151,390 +843,213 @@ export default function DiscoverView({
               ) : (
                 <div className="discover-artists-grid" data-testid="artists-grid">
                   {filteredArtists.map((artist) => (
-                    <div
+                    <DiscoverArtistCard
                       key={artist.id || artist.name}
-                      className="discover-artist-card"
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => onSelectArtist?.(artist.id, artist.name, artist)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault()
-                          onSelectArtist?.(artist.id, artist.name, artist)
-                        }
-                      }}
-                      aria-label={`View artist ${artist.name}`}
-                      data-testid={`artist-card-${artist.id || artist.name}`}
-                    >
-                      <ArtistAvatar artist={artist} token={token} />
-                      <h3 className="discover-artist-name" title={artist.name} data-testid="artist-name">
-                        {artist.name}
-                      </h3>
-                      <p className="discover-artist-count" data-testid="artist-track-count">
-                        {artist.track_count} {artist.track_count === 1 ? 'song' : 'songs'}
-                      </p>
-
-                      {artist.track_count > 0 && onPlayTracks && (
-                        <button
-                          type="button"
-                          className="discover-card-play-btn"
-                          onClick={(e) => handlePlayArtist(e, artist)}
-                          aria-label={`Play songs by ${artist.name}`}
-                          title={`Play ${artist.name}`}
-                          data-testid="artist-play-btn"
-                        >
-                          <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
-                            <path d="M8 5v14l11-7z" />
-                          </svg>
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        className={`discover-card-save-btn discover-artist-save-btn ${(artist.is_saved || savedArtists.has(artist.id || artist.name)) ? 'saved' : ''} ${(!onPlayTracks || artist.track_count === 0) ? 'no-play' : ''}`}
-                        onClick={(e) => handleSaveArtist(e, artist)}
-                        aria-label={(artist.is_saved || savedArtists.has(artist.id || artist.name)) ? "Remove from library" : "Save to library"}
-                        title={(artist.is_saved || savedArtists.has(artist.id || artist.name)) ? "Remove from library" : "Save to library"}
-                        data-testid="discover-add-artist-btn"
-                      >
-                        <span data-testid={`add-to-my-playlists-${artist.name}`} style={{ display: 'none' }} aria-hidden="true" />
-                        {(artist.is_saved || savedArtists.has(artist.id || artist.name)) ? (
-                          <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                            <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>
-                          </svg>
-                        ) : (
-                          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                            <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>
-                          </svg>
-                        )}
-                      </button>
-                    </div>
+                      artist={artist}
+                      token={token}
+                      isSaved={Boolean(artist.is_saved || savedArtists.has(artist.id || artist.name))}
+                      onSelectArtist={onSelectArtist}
+                      onPlayArtist={handlePlayArtist}
+                      onSaveArtist={handleSaveArtist}
+                      hasPlayHandler={Boolean(onPlayTracks)}
+                    />
                   ))}
                 </div>
               )}
             </section>
           )}
 
-      {/* SECTION: SHARED WITH YOU */}
-      {sharedPlaylists.length > 0 && (!q || filteredSharedPlaylists.length > 0) && (
-        <section className="discover-section" data-testid="discover-shared-playlists-section">
-          <div className="discover-section-header">
-            <h2 className="discover-section-title" data-testid="discover-shared-playlists-heading">Shared with You</h2>
-            <span className="discover-section-count">
-              {filteredSharedPlaylists.length} {filteredSharedPlaylists.length === 1 ? 'playlist' : 'playlists'}
-            </span>
-          </div>
+          {/* SECTION: SHARED WITH YOU */}
+          {sharedPlaylists.length > 0 && (!q || filteredSharedPlaylists.length > 0) && (
+            <section className="discover-section" data-testid="discover-shared-playlists-section">
+              <div className="discover-section-header">
+                <h2 className="discover-section-title" data-testid="discover-shared-playlists-heading">Shared with You</h2>
+                <span className="discover-section-count">
+                  {filteredSharedPlaylists.length} {filteredSharedPlaylists.length === 1 ? 'playlist' : 'playlists'}
+                </span>
+              </div>
 
-          {filteredSharedPlaylists.length === 0 ? (
-            <div className="discover-empty-state" data-testid="discover-shared-playlists-empty">
-              <svg viewBox="0 0 24 24" width="40" height="40" fill="currentColor">
-                <path d="M15 6H3v2h12V6zm0 4H3v2h12v-2zM3 16h8v-2H3v2zM17 6v8.18c-.31-.11-.65-.18-1-.18-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3V8h3V6h-5z" />
-              </svg>
-              <p className="discover-empty-title">
-                {q ? `No shared playlists matching "${searchFilter}"` : 'No shared playlists yet'}
-              </p>
-            </div>
-          ) : (
-            <div className="discover-playlists-grid" data-testid="shared-playlists-grid">
-              {filteredSharedPlaylists.map((pl) => (
-                <div
-                  key={pl.id || pl.name}
-                  className="discover-playlist-card"
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => onSelectPlaylist?.(pl.title || pl.name, pl)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault()
-                      onSelectPlaylist?.(pl.title || pl.name, pl)
-                    }
-                  }}
-                  aria-label={`Open shared playlist ${pl.name}`}
-                  data-testid={`shared-playlist-card-${pl.id || pl.name}`}
-                >
-                  <PlaylistThumb playlist={pl} token={token} />
-                  <div className="discover-playlist-info">
-                    <h3 className="discover-playlist-name" title={pl.name} data-testid="shared-playlist-title">
-                      {pl.name}
-                    </h3>
-                    <div className="discover-playlist-meta-row">
-                      <span className="curator-badge" data-testid="curator-badge" title={`Shared by @${pl.curator}`}>
-                        @{pl.curator}
-                      </span>
-                      <span className="visibility-badge" data-testid="visibility-badge">
-                        Shared
-                      </span>
-                      <span className="discover-playlist-count" data-testid="shared-playlist-count">
-                        {pl.track_count} {pl.track_count === 1 ? 'track' : 'tracks'}
-                      </span>
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    className={`discover-card-save-btn ${(pl.is_saved || savedPlaylists.has(pl.id || pl.name)) ? 'saved' : ''} ${(!onPlayTracks || pl.track_count === 0) ? 'no-play' : ''}`}
-                    onClick={(e) => handleSavePlaylist(e, pl)}
-                    aria-label={(pl.is_saved || savedPlaylists.has(pl.id || pl.name)) ? "Remove from library" : "Save to library"}
-                    title={(pl.is_saved || savedPlaylists.has(pl.id || pl.name)) ? "Remove from library" : "Save to library"}
-                    data-testid="discover-add-playlist-btn"
-                  >
-                    <span data-testid={`add-to-my-playlists-${pl.name}`} style={{ display: 'none' }} aria-hidden="true" />
-                    {(pl.is_saved || savedPlaylists.has(pl.id || pl.name)) ? (
-                      <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>
-                      </svg>
-                    ) : (
-                      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>
-                      </svg>
-                    )}
-                  </button>
-
-                  {pl.track_count > 0 && onPlayTracks && (
-                    <button
-                      type="button"
-                      className="discover-card-play-btn"
-                      onClick={(e) => handlePlayPlaylist(e, pl)}
-                      aria-label={`Play ${pl.name}`}
-                      title={`Play ${pl.name}`}
-                      data-testid="playlist-play-btn"
-                    >
-                      <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
-                        <path d="M8 5v14l11-7z" />
-                      </svg>
-                    </button>
-                  )}
+              {filteredSharedPlaylists.length === 0 ? (
+                <div className="discover-empty-state" data-testid="discover-shared-playlists-empty">
+                  <p className="discover-empty-title">
+                    {q ? `No shared playlists matching "${searchFilter}"` : 'No shared playlists yet'}
+                  </p>
                 </div>
-              ))}
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* SECTION 2: PUBLIC PLAYLISTS */}
-      {(!q || filteredPublicPlaylists.length > 0) && (
-        <section className="discover-section" data-testid="discover-public-playlists-section">
-          <div className="discover-section-header">
-            <h2 className="discover-section-title" data-testid="discover-public-playlists-heading">Public Playlists</h2>
-            <span className="discover-section-count">
-              {filteredPublicPlaylists.length} {filteredPublicPlaylists.length === 1 ? 'playlist' : 'playlists'}
-            </span>
-          </div>
-
-          {filteredPublicPlaylists.length === 0 ? (
-            <div className="discover-empty-state" data-testid="discover-public-playlists-empty">
-              <svg viewBox="0 0 24 24" width="40" height="40" fill="currentColor">
-                <path d="M15 6H3v2h12V6zm0 4H3v2h12v-2zM3 16h8v-2H3v2zM17 6v8.18c-.31-.11-.65-.18-1-.18-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3V8h3V6h-5z" />
-              </svg>
-              <p className="discover-empty-title">
-                {q ? `No public playlists matching "${searchFilter}"` : 'No public playlists yet'}
-              </p>
-              <p className="discover-empty-desc">
-                {q ? 'Try a different search keyword.' : 'Playlists marked as public by other users will appear here.'}
-              </p>
-            </div>
-          ) : (
-            <div className="discover-playlists-grid" data-testid="public-playlists-grid">
-              {filteredPublicPlaylists.map((pl) => (
-                <div
-                  key={pl.id || pl.name}
-                  className="discover-playlist-card"
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => onSelectPlaylist?.(pl.title || pl.name, pl)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault()
-                      onSelectPlaylist?.(pl.title || pl.name, pl)
-                    }
-                  }}
-                  aria-label={`Open public playlist ${pl.name}`}
-                  data-testid={`public-playlist-card-${pl.id || pl.name}`}
-                >
-                  <PlaylistThumb playlist={pl} token={token} />
-                  <div className="discover-playlist-info">
-                    <h3 className="discover-playlist-name" title={pl.name} data-testid="public-playlist-title">
-                      {pl.name}
-                    </h3>
-                    <div className="discover-playlist-meta-row">
-                      <span className="curator-badge" data-testid="curator-badge" title={`Curated by @${pl.curator}`}>
-                        @{pl.curator}
-                      </span>
-                      <span className="visibility-badge" data-testid="visibility-badge">
-                        Public
-                      </span>
-                      <span className="discover-playlist-count" data-testid="public-playlist-count">
-                        {pl.track_count} {pl.track_count === 1 ? 'track' : 'tracks'}
-                      </span>
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    className={`discover-card-save-btn ${(pl.is_saved || savedPlaylists.has(pl.id || pl.name)) ? 'saved' : ''} ${(!onPlayTracks || pl.track_count === 0) ? 'no-play' : ''}`}
-                    onClick={(e) => handleSavePlaylist(e, pl)}
-                    aria-label={(pl.is_saved || savedPlaylists.has(pl.id || pl.name)) ? "Remove from library" : "Save to library"}
-                    title={(pl.is_saved || savedPlaylists.has(pl.id || pl.name)) ? "Remove from library" : "Save to library"}
-                    data-testid="discover-add-playlist-btn"
-                  >
-                    <span data-testid={`add-to-my-playlists-${pl.name}`} style={{ display: 'none' }} aria-hidden="true" />
-                    {(pl.is_saved || savedPlaylists.has(pl.id || pl.name)) ? (
-                      <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>
-                      </svg>
-                    ) : (
-                      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>
-                      </svg>
-                    )}
-                  </button>
-
-                  {pl.track_count > 0 && onPlayTracks && (
-                    <button
-                      type="button"
-                      className="discover-card-play-btn"
-                      onClick={(e) => handlePlayPlaylist(e, pl)}
-                      aria-label={`Play ${pl.name}`}
-                      title={`Play ${pl.name}`}
-                      data-testid="playlist-play-btn"
-                    >
-                      <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
-                        <path d="M8 5v14l11-7z" />
-                      </svg>
-                    </button>
-                  )}
+              ) : (
+                <div className="discover-playlists-grid" data-testid="shared-playlists-grid">
+                  {filteredSharedPlaylists.map((pl) => (
+                    <DiscoverPlaylistCard
+                      key={pl.id || pl.name}
+                      playlist={pl}
+                      kind="shared"
+                      token={token}
+                      isSaved={Boolean(pl.is_saved || savedPlaylists.has(pl.id || pl.name))}
+                      onSelectPlaylist={onSelectPlaylist}
+                      onPlayPlaylist={handlePlayPlaylist}
+                      onSavePlaylist={handleSavePlaylist}
+                      hasPlayHandler={Boolean(onPlayTracks)}
+                    />
+                  ))}
                 </div>
-              ))}
-            </div>
+              )}
+            </section>
           )}
-        </section>
-      )}
 
-      {/* SECTION 3: FOLDER PLAYLISTS */}
-      {(!q || filteredFolderPlaylists.length > 0) && (
-        <section className="discover-section" data-testid="discover-folder-playlists-section">
-          <div className="discover-section-header">
-            <h2 className="discover-section-title" data-testid="discover-folder-playlists-heading">Folder Playlists</h2>
-            <span className="discover-section-count">
-              {filteredFolderPlaylists.length} {filteredFolderPlaylists.length === 1 ? 'collection' : 'collections'}
-            </span>
-          </div>
+          {/* SECTION 2: PUBLIC PLAYLISTS */}
+          {(!q || filteredPublicPlaylists.length > 0) && (
+            <section className="discover-section" data-testid="discover-public-playlists-section">
+              <div className="discover-section-header">
+                <h2 className="discover-section-title" data-testid="discover-public-playlists-heading">Public Playlists</h2>
+                <span className="discover-section-count">
+                  {filteredPublicPlaylists.length} {filteredPublicPlaylists.length === 1 ? 'playlist' : 'playlists'}
+                </span>
+              </div>
 
-          {filteredFolderPlaylists.length === 0 ? (
-            <div className="discover-empty-state" data-testid="discover-folder-playlists-empty">
-              <svg viewBox="0 0 24 24" width="40" height="40" fill="currentColor">
-                <path d="M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z" />
-              </svg>
-              <p className="discover-empty-title">
-                {q ? `No folder playlists matching "${searchFilter}"` : 'No folder collections found'}
-              </p>
-              <p className="discover-empty-desc">
-                {q ? 'Try clearing your search query.' : 'Admin-managed music folders classified as playlists will appear here.'}
-              </p>
-            </div>
-          ) : (
-            <div className="discover-playlists-grid" data-testid="folder-playlists-grid">
-              {filteredFolderPlaylists.map((pl) => (
-                <div
-                  key={pl.id || pl.name}
-                  className="discover-playlist-card"
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => onSelectPlaylist?.(pl.title || pl.name, pl)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault()
-                      onSelectPlaylist?.(pl.title || pl.name, pl)
-                    }
-                  }}
-                  aria-label={`Open folder playlist ${pl.name}`}
-                  data-testid={`folder-playlist-card-${pl.name}`}
-                >
-                  <PlaylistThumb playlist={pl} token={token} />
-                  <div className="discover-playlist-info">
-                    <h3 className="discover-playlist-name" title={pl.name} data-testid="folder-playlist-title">
-                      {pl.name}
-                    </h3>
-                    <div className="discover-playlist-meta-row">
-                      <span className="folder-badge" data-testid="folder-badge">
-                        Folder
-                      </span>
-                      <span className="discover-playlist-count" data-testid="folder-playlist-count">
-                        {pl.track_count} {pl.track_count === 1 ? 'track' : 'tracks'}
-                      </span>
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    className={`discover-card-save-btn ${(pl.is_saved || savedPlaylists.has(pl.id || pl.name)) ? 'saved' : ''} ${(!onPlayTracks || pl.track_count === 0) ? 'no-play' : ''}`}
-                    onClick={(e) => handleSavePlaylist(e, pl)}
-                    aria-label={(pl.is_saved || savedPlaylists.has(pl.id || pl.name)) ? "Remove from library" : "Save to library"}
-                    title={(pl.is_saved || savedPlaylists.has(pl.id || pl.name)) ? "Remove from library" : "Save to library"}
-                    data-testid="discover-add-playlist-btn"
-                  >
-                    <span data-testid={`add-to-my-playlists-${pl.name}`} style={{ display: 'none' }} aria-hidden="true" />
-                    {(pl.is_saved || savedPlaylists.has(pl.id || pl.name)) ? (
-                      <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>
-                      </svg>
-                    ) : (
-                      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>
-                      </svg>
-                    )}
-                  </button>
-
-                  {pl.track_count > 0 && onPlayTracks && (
-                    <button
-                      type="button"
-                      className="discover-card-play-btn"
-                      onClick={(e) => handlePlayPlaylist(e, pl)}
-                      aria-label={`Play ${pl.name}`}
-                      title={`Play ${pl.name}`}
-                      data-testid="folder-playlist-play-btn"
-                    >
-                      <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
-                        <path d="M8 5v14l11-7z" />
-                      </svg>
-                    </button>
-                  )}
+              {filteredPublicPlaylists.length === 0 ? (
+                <div className="discover-empty-state" data-testid="discover-public-playlists-empty">
+                  <svg viewBox="0 0 24 24" width="40" height="40" fill="currentColor">
+                    <path d="M15 6H3v2h12V6zm0 4H3v2h12v-2zM3 16h8v-2H3v2zM17 6v8.18c-.31-.11-.65-.18-1-.18-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3V8h3V6h-5z" />
+                  </svg>
+                  <p className="discover-empty-title">
+                    {q ? `No public playlists matching "${searchFilter}"` : 'No public playlists yet'}
+                  </p>
+                  <p className="discover-empty-desc">
+                    {q ? 'Try a different search keyword.' : 'Playlists marked as public by other users will appear here.'}
+                  </p>
                 </div>
-              ))}
-            </div>
+              ) : (
+                <div className="discover-playlists-grid" data-testid="public-playlists-grid">
+                  {filteredPublicPlaylists.map((pl) => (
+                    <DiscoverPlaylistCard
+                      key={pl.id || pl.name}
+                      playlist={pl}
+                      kind="public"
+                      token={token}
+                      isSaved={Boolean(pl.is_saved || savedPlaylists.has(pl.id || pl.name))}
+                      onSelectPlaylist={onSelectPlaylist}
+                      onPlayPlaylist={handlePlayPlaylist}
+                      onSavePlaylist={handleSavePlaylist}
+                      hasPlayHandler={Boolean(onPlayTracks)}
+                    />
+                  ))}
+                </div>
+              )}
+            </section>
           )}
-        </section>
-      )}
 
-      {/* SECTION: SONGS (when search query is active and songs match - displayed AFTER artists & playlists) */}
-      {q && filteredSongs.length > 0 && (
-        <section className="discover-section discover-songs-section" data-testid="discover-songs-section">
-          <div className="discover-section-header">
-            <h2 className="discover-section-title" data-testid="discover-songs-heading">Songs</h2>
-            <span className="discover-section-count" data-testid="discover-songs-count">
-              {filteredSongs.length} {filteredSongs.length === 1 ? 'song' : 'songs'}
-            </span>
-          </div>
+          {/* SECTION 3: FOLDER PLAYLISTS */}
+          {(!q || filteredFolderPlaylists.length > 0) && (
+            <section className="discover-section" data-testid="discover-folder-playlists-section">
+              <div className="discover-section-header">
+                <h2 className="discover-section-title" data-testid="discover-folder-playlists-heading">Folder Playlists</h2>
+                <span className="discover-section-count">
+                  {filteredFolderPlaylists.length} {filteredFolderPlaylists.length === 1 ? 'collection' : 'collections'}
+                </span>
+              </div>
 
-          <div className="discover-songs-list" data-testid="discover-songs-list" role="list">
-            {filteredSongs.map((song, idx) => (
-              <DiscoverSongRow
-                key={song.id || song.path || idx}
-                song={song}
-                idx={idx}
-                token={token}
-                onPlayTracks={onPlayTracks}
-                onToggleSaveTrack={onToggleSaveTrack}
-                onAddToPlaylist={onAddToPlaylist}
-                onToggleFavorite={onToggleFavorite}
-                favorites={favorites}
-                savedTracks={propSavedTracks}
-                onDownloadTrack={onDownloadTrack}
-              />
-            ))}
-          </div>
-        </section>
-      )}
+              {filteredFolderPlaylists.length === 0 ? (
+                <div className="discover-empty-state" data-testid="discover-folder-playlists-empty">
+                  <svg viewBox="0 0 24 24" width="40" height="40" fill="currentColor">
+                    <path d="M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z" />
+                  </svg>
+                  <p className="discover-empty-title">
+                    {q ? `No folder playlists matching "${searchFilter}"` : 'No folder collections found'}
+                  </p>
+                  <p className="discover-empty-desc">
+                    {q ? 'Try clearing your search query.' : 'Admin-managed music folders classified as playlists will appear here.'}
+                  </p>
+                </div>
+              ) : (
+                <div className="discover-playlists-grid" data-testid="folder-playlists-grid">
+                  {filteredFolderPlaylists.map((pl) => (
+                    <DiscoverPlaylistCard
+                      key={pl.id || pl.name}
+                      playlist={pl}
+                      kind="folder"
+                      token={token}
+                      isSaved={Boolean(pl.is_saved || savedPlaylists.has(pl.id || pl.name))}
+                      onSelectPlaylist={onSelectPlaylist}
+                      onPlayPlaylist={handlePlayPlaylist}
+                      onSavePlaylist={handleSavePlaylist}
+                      hasPlayHandler={Boolean(onPlayTracks)}
+                    />
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* SECTION: SONGS (when search query or filter chip is active and songs match) */}
+          {(q || hasActiveFilterChip) && filteredSongs.length > 0 && (
+            <section className="discover-section discover-songs-section" data-testid="discover-songs-section">
+              <div className="discover-section-header">
+                <h2 className="discover-section-title" data-testid="discover-songs-heading">Songs</h2>
+                <span className="discover-section-count" data-testid="discover-songs-count">
+                  {filteredSongs.length} {filteredSongs.length === 1 ? 'song' : 'songs'}
+                </span>
+              </div>
+
+              {shouldVirtualizeSongs ? (
+                <div
+                  ref={songsScrollRef}
+                  className="discover-songs-list discover-songs-virtualized"
+                  data-testid="discover-songs-list"
+                  role="list"
+                  style={{ maxHeight: '60vh', overflowY: 'auto', position: 'relative' }}
+                >
+                  <div style={{ height: `${songsVirtualizer.getTotalSize()}px`, width: '100%', position: 'relative' }}>
+                    {songsVirtualizer.getVirtualItems().map((vRow) => {
+                      const idx = vRow.index
+                      const song = filteredSongs[idx]
+                      return (
+                        <div
+                          key={song.id || song.path || idx}
+                          style={{
+                            position: 'absolute',
+                            top: 0,
+                            left: 0,
+                            width: '100%',
+                            transform: `translateY(${vRow.start}px)`
+                          }}
+                        >
+                          <DiscoverSongRow
+                            song={song}
+                            idx={idx}
+                            token={token}
+                            onPlayTracks={onPlayTracks}
+                            onToggleSaveTrack={onToggleSaveTrack}
+                            onAddToPlaylist={onAddToPlaylist}
+                            onToggleFavorite={onToggleFavorite}
+                            favorites={favorites}
+                            savedTracks={propSavedTracks}
+                            onDownloadTrack={onDownloadTrack}
+                          />
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <div className="discover-songs-list" data-testid="discover-songs-list" role="list">
+                  {filteredSongs.map((song, idx) => (
+                    <DiscoverSongRow
+                      key={song.id || song.path || idx}
+                      song={song}
+                      idx={idx}
+                      token={token}
+                      onPlayTracks={onPlayTracks}
+                      onToggleSaveTrack={onToggleSaveTrack}
+                      onAddToPlaylist={onAddToPlaylist}
+                      onToggleFavorite={onToggleFavorite}
+                      favorites={favorites}
+                      savedTracks={propSavedTracks}
+                      onDownloadTrack={onDownloadTrack}
+                    />
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
         </>
       )}
     </div>

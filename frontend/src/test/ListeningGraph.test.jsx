@@ -92,4 +92,19 @@ describe('ListeningGraph Component', () => {
       )
     })
   })
+
+  it('renders Recharts area chart with CSV and PNG export buttons', async () => {
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => mock24hData
+    })
+
+    render(<ListeningGraph token="test-token" />)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('listening-graph-chart')).toBeInTheDocument()
+      expect(screen.getByTestId('graph-export-csv')).not.toBeDisabled()
+      expect(screen.getByTestId('graph-export-png')).not.toBeDisabled()
+    })
+  })
 })

@@ -580,6 +580,33 @@ def write_lrc_file(target_lrc_path, content):
         f.write(content.strip() + "\n")
     os.replace(tmp_path, target_lrc_path)
 
+
+def sync_lrc_to_db(data_dir, rel_path, lrc_path):
+    """Parse written .lrc file and sync track_cache, track_lyrics_lines, and search_index_fts in stats.db."""
+    db_path = os.path.join(data_dir, "stats.db")
+    if not os.path.isfile(db_path):
+        return False
+    try:
+        import sqlite3
+        backend_dir = os.path.dirname(os.path.abspath(__file__))
+        if backend_dir not in sys.path:
+            sys.path.insert(0, backend_dir)
+        import library_scanner
+
+        canon = os.path.normpath(rel_path).replace("\\", "/")
+        full_audio = os.path.splitext(lrc_path)[0]
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        try:
+            library_scanner.sync_track_lyrics(conn, canon, full_audio, bump_version=True)
+        finally:
+            conn.close()
+        return True
+    except Exception as e:
+        print(f"[Worker DB Lyrics Sync Warning] {e}", file=sys.stderr)
+        return False
+
 def offload_to_remote_whisper(audio_path, remote_url, model_name, language, model_source="online", ephemeral_ram=True, server_url=None, timeout=120):
     """
     Offloads audio file to a remote GPU Whisper microservice.
@@ -695,19 +722,41 @@ def main():
             or os.path.dirname(s[0]).lower().endswith("/" + target_pl)
         ]
         if not matched:
-            # Check virtual playlist table from sangita.db
-            db_path = os.path.join(data_dir, "sangita.db")
-            if os.path.isfile(db_path):
-                try:
-                    import sqlite3
-                    conn = sqlite3.connect(db_path)
-                    cur = conn.cursor()
-                    rows = cur.execute("SELECT track_path FROM playlist_tracks WHERE playlist_name = ?", (args.playlist,)).fetchall()
-                    conn.close()
-                    db_paths = [r[0] for r in rows]
-                    matched = [s for s in all_songs if s[0] in db_paths]
-                except Exception as e:
-                    print(f"[Worker DB Warning] {e}", file=sys.stderr)
+            # Check virtual playlist tables from stats.db (fallback sangita.db)
+            for db_name in ("stats.db", "sangita.db"):
+                db_path = os.path.join(data_dir, db_name)
+                if os.path.isfile(db_path):
+                    try:
+                        import sqlite3
+                        conn = sqlite3.connect(db_path)
+                        cur = conn.cursor()
+                        rows = cur.execute(
+                            "SELECT track_path FROM playlist_tracks WHERE LOWER(playlist_name) = LOWER(?)",
+                            (args.playlist,),
+                        ).fetchall()
+                        if not rows:
+                            try:
+                                rows = cur.execute(
+                                    """
+                                    SELECT pt.track_path
+                                    FROM playlist_tracks_v2 pt
+                                    JOIN playlists p ON p.id = pt.playlist_id
+                                    WHERE LOWER(p.title) = LOWER(?)
+                                    """,
+                                    (args.playlist,),
+                                ).fetchall()
+                            except Exception:
+                                rows = []
+                        conn.close()
+                        db_paths = {os.path.normpath(r[0]).replace("\\", "/") for r in rows}
+                        matched = [
+                            s for s in all_songs
+                            if os.path.normpath(s[0]).replace("\\", "/") in db_paths
+                        ]
+                        if matched:
+                            break
+                    except Exception as e:
+                        print(f"[Worker DB Warning] {e}", file=sys.stderr)
         if not matched:
             print(f"[Worker Error] No songs found for playlist '{args.playlist}' in {music_dir}", file=sys.stderr)
             sys.exit(1)
@@ -961,6 +1010,7 @@ def main():
         if lrc_content and lrc_content.strip():
             try:
                 write_lrc_file(lrc_path, lrc_content)
+                sync_lrc_to_db(data_dir, rel_path, lrc_path)
                 counts[source_tag if source_tag in counts else "whisper"] = counts.get(source_tag if source_tag in counts else "whisper", 0) + 1
                 log_report(data_dir, {
                     "filepath": rel_path,
