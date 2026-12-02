@@ -308,23 +308,10 @@ function Hero({
     setShowDeleteDialog(false)
   }
 
-  const handleToggleSave = async () => {
+  const handleToggleSave = () => {
     const nextSaved = !isSavedState
-    setIsSavedState(nextSaved)
     if (onToggleSave) {
       onToggleSave(nextSaved)
-    }
-    const idToUse = playlistId
-    if (idToUse && token) {
-      try {
-        const method = nextSaved ? 'POST' : 'DELETE'
-        await fetch(`/api/v2/playlists/${encodeURIComponent(idToUse)}/save`, {
-          method,
-          headers: { Authorization: `Bearer ${token}` }
-        })
-      } catch (err) {
-        console.warn('Failed to toggle save:', err)
-      }
     }
   }
 
@@ -436,8 +423,11 @@ function Hero({
                 onClick={() => {
                   setIsMenuOpen(false)
                   onSaveToMyPlaylists({
-                    playlistName,
+                    id: playlistId,
                     playlistId,
+                    title: playlistName,
+                    name: playlistName,
+                    playlistName,
                     tracks
                   })
                 }}

@@ -26,6 +26,7 @@ services:
       - SANGITA_PASS=${SANGITA_PASS:?Set SANGITA_PASS in .env}
       - SECRET_KEY=${SECRET_KEY:?Set SECRET_KEY in .env}
       - SYNC_SERVER_URL=http://sync-server:3001
+      - TOKEN_TTL=${TOKEN_TTL:-2592000}
     depends_on:
       - redis
     restart: unless-stopped

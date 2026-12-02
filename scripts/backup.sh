@@ -45,55 +45,112 @@ if [[ ! -d "${DATA_DIR}" ]]; then
     exit 1
 fi
 
+DB_PATH="${DATA_DIR}/stats.db"
+if [[ ! -f "${DB_PATH}" ]]; then
+    echo "ERROR: Expected database '${DB_PATH}' does not exist." >&2
+    exit 1
+fi
+
 START_TIME=$(date +%s)
 echo "=== Sangita Backup Started at $(date -u) ==="
 echo "Source Data:   ${DATA_DIR}"
 echo "Source Music:  $([ "${INCLUDE_MUSIC}" = true ] && echo "${MUSIC_DIR}" || echo "[Skipped]")"
-echo "Target:        ${BACKUP_DIR}"
+echo "Target Root:   ${BACKUP_ROOT}"
 
-mkdir -p "${BACKUP_DIR}/data"
-chmod 700 "${BACKUP_DIR}"
-
-# 1. Atomic SQLite Backup (WAL-safe)
-DB_PATH="${DATA_DIR}/stats.db"
-if [[ -f "${DB_PATH}" ]]; then
-    echo "[1/4] Creating atomic snapshot of SQLite database..."
-    if command -v sqlite3 >/dev/null 2>&1; then
-        # VACUUM INTO produces an atomic, clean single-file snapshot even under active WAL writes
-        sqlite3 "${DB_PATH}" "VACUUM INTO '${BACKUP_DIR}/data/stats.db';"
-        sqlite3 "${BACKUP_DIR}/data/stats.db" "PRAGMA integrity_check;" >/dev/null
-    else
-        echo "WARNING: sqlite3 CLI not found. Falling back to file copy (WAL files included if present)." >&2
-        cp -p "${DATA_DIR}/stats.db"* "${BACKUP_DIR}/data/"
+STAGE_DIR=""
+cleanup() {
+    local exit_code="${1:-$?}"
+    trap - EXIT INT TERM
+    if [[ -n "${STAGE_DIR:-}" && -d "${STAGE_DIR}" ]]; then
+        rm -rf "${STAGE_DIR}"
     fi
+    exit "${exit_code}"
+}
+trap cleanup EXIT
+trap 'cleanup 130' INT
+trap 'cleanup 143' TERM
+
+# Ensure destination backup root exists before staging
+mkdir -p "${BACKUP_ROOT}"
+
+# Setup temporary staging directory inside destination root to guarantee atomic same-filesystem publishing
+STAGE_DIR=$(mktemp -d "${BACKUP_ROOT}/.stage_XXXXXX" 2>/dev/null || mktemp -d -p "${BACKUP_ROOT}" .stage_XXXXXX)
+chmod 700 "${STAGE_DIR}"
+
+STAGE_BACKUP_DIR="${STAGE_DIR}/${BACKUP_NAME}"
+mkdir -p "${STAGE_BACKUP_DIR}/data"
+chmod 700 "${STAGE_BACKUP_DIR}"
+
+# 1. Atomic SQLite Backup (WAL-safe via online backup API or VACUUM INTO)
+echo "[1/4] Creating atomic snapshot of SQLite database..."
+if command -v sqlite3 >/dev/null 2>&1; then
+    # VACUUM INTO produces an atomic, clean single-file snapshot even under active WAL writes
+    sqlite3 "${DB_PATH}" "VACUUM INTO '${STAGE_BACKUP_DIR}/data/stats.db';"
+elif command -v python3 >/dev/null 2>&1; then
+    echo "Notice: sqlite3 CLI not found. Using Python SQLite online backup API..."
+    python3 -c "
+import sqlite3, sys
+try:
+    src = sqlite3.connect('${DB_PATH}')
+    dst = sqlite3.connect('${STAGE_BACKUP_DIR}/data/stats.db')
+    with dst:
+        src.backup(dst)
+    dst.close()
+    src.close()
+except Exception as e:
+    sys.stderr.write(f'ERROR: Python SQLite backup failed: {e}\n')
+    sys.exit(1)
+"
 else
-    echo "[1/4] Notice: No stats.db found in ${DATA_DIR}."
+    echo "ERROR: Neither sqlite3 CLI nor python3 sqlite3 module is available for safe online backup." >&2
+    exit 1
 fi
+
+# Verify snapshot integrity - must return strictly 'ok'
+echo "Verifying snapshot integrity..."
+INTEGRITY_RESULT=""
+if command -v sqlite3 >/dev/null 2>&1; then
+    INTEGRITY_RESULT=$(sqlite3 "${STAGE_BACKUP_DIR}/data/stats.db" "PRAGMA integrity_check;")
+elif command -v python3 >/dev/null 2>&1; then
+    INTEGRITY_RESULT=$(python3 -c "
+import sqlite3
+conn = sqlite3.connect('${STAGE_BACKUP_DIR}/data/stats.db')
+res = conn.execute('PRAGMA integrity_check;').fetchone()[0]
+conn.close()
+print(res)
+")
+fi
+
+if [[ "${INTEGRITY_RESULT}" != "ok" ]]; then
+    echo "ERROR: Database integrity check failed. Expected 'ok', got '${INTEGRITY_RESULT}'" >&2
+    exit 1
+fi
+echo "Database integrity check: OK"
 
 # 2. Copy application configuration and secret credentials
 echo "[2/4] Archiving credentials, users, and node configuration..."
 for f in users.json .secret_key lyrics_node_config.json lyrics_status.json lyrics_report.csv; do
     if [[ -f "${DATA_DIR}/${f}" ]]; then
-        cp -p "${DATA_DIR}/${f}" "${BACKUP_DIR}/data/"
+        cp -p "${DATA_DIR}/${f}" "${STAGE_BACKUP_DIR}/data/"
     fi
 done
 
 # Ensure secret key file has restricted permissions in backup
-if [[ -f "${BACKUP_DIR}/data/.secret_key" ]]; then
-    chmod 600 "${BACKUP_DIR}/data/.secret_key"
+if [[ -f "${STAGE_BACKUP_DIR}/data/.secret_key" ]]; then
+    chmod 600 "${STAGE_BACKUP_DIR}/data/.secret_key"
 fi
 
 # Include .env if present in root
 if [[ -f "${WORKSPACE_ROOT}/.env" ]]; then
-    cp -p "${WORKSPACE_ROOT}/.env" "${BACKUP_DIR}/"
-    chmod 600 "${BACKUP_DIR}/.env"
+    cp -p "${WORKSPACE_ROOT}/.env" "${STAGE_BACKUP_DIR}/"
+    chmod 600 "${STAGE_BACKUP_DIR}/.env"
 fi
 
 # 3. Optional Music Library Backup
 if [[ "${INCLUDE_MUSIC}" = true && -d "${MUSIC_DIR}" ]]; then
     echo "[3/4] Copying music library..."
-    mkdir -p "${BACKUP_DIR}/music"
-    cp -rp "${MUSIC_DIR}/." "${BACKUP_DIR}/music/"
+    mkdir -p "${STAGE_BACKUP_DIR}/music"
+    cp -rp "${MUSIC_DIR}/." "${STAGE_BACKUP_DIR}/music/"
 else
     echo "[3/4] Skipping music files as requested or music directory absent."
 fi
@@ -106,11 +163,11 @@ if command -v git >/dev/null 2>&1 && git -C "${WORKSPACE_ROOT}" rev-parse --is-i
 fi
 
 USER_COUNT=0
-if [[ -f "${BACKUP_DIR}/data/users.json" ]]; then
-    USER_COUNT=$(grep -c '"username"' "${BACKUP_DIR}/data/users.json" || true)
+if [[ -f "${STAGE_BACKUP_DIR}/data/users.json" ]]; then
+    USER_COUNT=$(grep -c '"username"' "${STAGE_BACKUP_DIR}/data/users.json" || true)
 fi
 
-MANIFEST_FILE="${BACKUP_DIR}/manifest.json"
+MANIFEST_FILE="${STAGE_BACKUP_DIR}/manifest.json"
 cat > "${MANIFEST_FILE}" <<EOF
 {
   "timestamp": "${TIMESTAMP}",
@@ -123,18 +180,29 @@ EOF
 
 # Calculate checksums for data files
 if command -v sha256sum >/dev/null 2>&1; then
-    (cd "${BACKUP_DIR}" && find data -type f -exec sha256sum {} + > checksums.sha256)
+    (cd "${STAGE_BACKUP_DIR}" && find data -type f -exec sha256sum {} + > checksums.sha256)
 fi
 
-FINAL_OUTPUT="${BACKUP_DIR}"
+# 5. Atomic Publish to Destination (same-filesystem atomic rename)
+FINAL_OUTPUT=""
+
 if [[ "${ARCHIVE_MODE}" = true ]]; then
-    ARCHIVE_FILE="${BACKUP_ROOT}/${BACKUP_NAME}.tar.gz"
+    ARCHIVE_NAME="${BACKUP_NAME}.tar.gz"
+    ARCHIVE_FILE="${BACKUP_ROOT}/${ARCHIVE_NAME}"
+    STAGE_ARCHIVE="${STAGE_DIR}/${ARCHIVE_NAME}"
     echo "Compressing backup into ${ARCHIVE_FILE}..."
-    tar -czf "${ARCHIVE_FILE}" -C "${BACKUP_ROOT}" "${BACKUP_NAME}"
-    chmod 600 "${ARCHIVE_FILE}"
-    rm -rf "${BACKUP_DIR}"
+    tar -czf "${STAGE_ARCHIVE}" -C "${STAGE_DIR}" "${BACKUP_NAME}"
+    chmod 600 "${STAGE_ARCHIVE}"
+    mv "${STAGE_DIR}/${ARCHIVE_NAME}" "${BACKUP_ROOT}/${ARCHIVE_NAME}"
     FINAL_OUTPUT="${ARCHIVE_FILE}"
+else
+    mv "${STAGE_BACKUP_DIR}" "${BACKUP_ROOT}/${BACKUP_NAME}"
+    FINAL_OUTPUT="${BACKUP_ROOT}/${BACKUP_NAME}"
 fi
+
+# Clean up staging directory immediately after publication
+rm -rf "${STAGE_DIR}"
+STAGE_DIR=""
 
 END_TIME=$(date +%s)
 ELAPSED=$((END_TIME - START_TIME))

@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import React from 'react'
 import DiscoverView, { matchIndividualLetters } from '../components/DiscoverView.jsx'
+import { rankMatch, compareSearchResults, normalizeSearchText } from '../utils/searchEngine.js'
 
 describe('DiscoverView Component', () => {
   beforeEach(() => {
@@ -444,6 +445,92 @@ describe('DiscoverView Component', () => {
     })
   })
 
+  it('keeps distinct saved state by id when two public playlists share the same title "Road Trip"', async () => {
+    const mockPlaylists = [
+      {
+        id: 'pl-alice',
+        title: 'Road Trip',
+        curator: 'alice',
+        owner: 'alice',
+        visibility: 'public',
+        is_public: true,
+        is_saved: false,
+        track_count: 4,
+        tracks: ['Alice/song1.mp3']
+      },
+      {
+        id: 'pl-bob',
+        title: 'Road Trip',
+        curator: 'bob',
+        owner: 'bob',
+        visibility: 'public',
+        is_public: true,
+        is_saved: false,
+        track_count: 6,
+        tracks: ['Bob/song1.mp3']
+      }
+    ]
+
+    global.fetch = vi.fn().mockImplementation((url) => {
+      if (url.includes('/api/v2/playlists?discover=true')) {
+        return Promise.resolve({ ok: true, json: async () => mockPlaylists })
+      }
+      if (url.includes('/api/v2/playlists/pl-alice/save') || url.includes('/api/v2/playlists/pl-bob/save')) {
+        return Promise.resolve({ ok: true, json: async () => ({ status: 'ok' }) })
+      }
+      return Promise.resolve({ ok: true, json: async () => [] })
+    })
+
+    const handleSavePlaylist = vi.fn()
+
+    render(
+      <DiscoverView
+        token="test-token"
+        playlists={{}}
+        trackMetadata={{}}
+        onSavePlaylist={handleSavePlaylist}
+      />
+    )
+
+    const aliceCard = await screen.findByTestId('public-playlist-card-pl-alice')
+    const bobCard = await screen.findByTestId('public-playlist-card-pl-bob')
+
+    const aliceBtn = within(aliceCard).getByTestId('discover-add-playlist-btn')
+    const bobBtn = within(bobCard).getByTestId('discover-add-playlist-btn')
+
+    expect(aliceBtn).not.toHaveClass('saved')
+    expect(bobBtn).not.toHaveClass('saved')
+
+    // Save Alice's "Road Trip" -> ONLY Alice's button updates
+    fireEvent.click(aliceBtn)
+
+    await waitFor(() => {
+      expect(aliceBtn).toHaveClass('saved')
+      expect(aliceBtn).toHaveAttribute('aria-label', 'Remove from library')
+    })
+    expect(bobBtn).not.toHaveClass('saved')
+    expect(bobBtn).toHaveAttribute('aria-label', 'Save to library')
+
+    // Save Bob's "Road Trip" too
+    fireEvent.click(bobBtn)
+
+    await waitFor(() => {
+      expect(bobBtn).toHaveClass('saved')
+      expect(bobBtn).toHaveAttribute('aria-label', 'Remove from library')
+    })
+    expect(aliceBtn).toHaveClass('saved')
+
+    // Remove Alice's "Road Trip" -> ONLY Alice's updates; Bob's stays saved
+    fireEvent.click(aliceBtn)
+
+    await waitFor(() => {
+      expect(aliceBtn).not.toHaveClass('saved')
+      expect(aliceBtn).toHaveAttribute('aria-label', 'Save to library')
+    })
+    expect(bobBtn).toHaveClass('saved')
+    expect(bobBtn).toHaveAttribute('aria-label', 'Remove from library')
+  })
+
   it('does not update local state or notify onSavePlaylist if server save call fails', async () => {
     const mockPlaylists = [
       {
@@ -596,7 +683,7 @@ describe('DiscoverView Component', () => {
     expect(screen.getByTestId('public-playlist-card-pub-1')).toBeInTheDocument()
   })
 
-  describe('matchIndividualLetters helper algorithm', () => {
+  describe('Unified Search and Ranking Specification', () => {
     it('returns true for empty or blank query', () => {
       expect(matchIndividualLetters('', 'Blinding Lights')).toBe(true)
       expect(matchIndividualLetters('   ', 'Blinding Lights')).toBe(true)
@@ -604,34 +691,53 @@ describe('DiscoverView Component', () => {
       expect(matchIndividualLetters(undefined, 'Blinding Lights')).toBe(true)
     })
 
-    it('matches exact substring case-insensitively', () => {
+    it('matches exact substring and word prefix case-insensitively', () => {
       expect(matchIndividualLetters('blind', 'Blinding Lights')).toBe(true)
       expect(matchIndividualLetters('LIGHTS', 'Blinding Lights')).toBe(true)
-    })
-
-    it('matches sequential subsequence', () => {
       expect(matchIndividualLetters('bl', 'Blinding Lights')).toBe(true)
-      expect(matchIndividualLetters('bldng', 'Blinding Lights')).toBe(true)
     })
 
-    it('matches individual letters out of order (multiset matching)', () => {
-      // "bldng lghts"
-      expect(matchIndividualLetters('bldng lghts', 'Blinding Lights')).toBe(true)
-      // "bligh"
-      expect(matchIndividualLetters('bligh', 'Blinding Lights')).toBe(true)
-      // Shuffled letters of "lights" -> "ghilt"
-      expect(matchIndividualLetters('ghilt', 'Lights')).toBe(true)
-    })
-
-    it('matches multi-word tokens across fields', () => {
-      expect(matchIndividualLetters('weeknd lights', 'Blinding Lights', 'The Weeknd')).toBe(true)
-      expect(matchIndividualLetters('blnding wknd', 'Blinding Lights', 'The Weeknd')).toBe(true)
-    })
-
-    it('rejects characters not present in target or exceeding char count', () => {
+    it('rejects arbitrary anagrams and scrambled letter rearrangements', () => {
+      // Anagram of "Lights" -> "ghilt" must NOT match
+      expect(matchIndividualLetters('ghilt', 'Lights')).toBe(false)
+      expect(matchIndividualLetters('headradio', 'Radiohead')).toBe(false)
+      expect(matchIndividualLetters('plkrma', 'Karma Police')).toBe(false)
       expect(matchIndividualLetters('xyz', 'Blinding Lights')).toBe(false)
-      // "Lights" only has one 'i', so 'ii' should fail
-      expect(matchIndividualLetters('ii', 'Lights')).toBe(false)
+    })
+
+    it('matches multi-word tokens across fields in order', () => {
+      expect(matchIndividualLetters('weeknd lights', 'Blinding Lights', 'The Weeknd')).toBe(true)
+      expect(matchIndividualLetters('the weeknd', 'Blinding Lights', 'The Weeknd')).toBe(true)
+    })
+
+    it('ranks exact match higher than prefix, and prefix higher than secondary artist match', () => {
+      const exact = rankMatch('Blinding Lights', 'Blinding Lights', { artist: 'The Weeknd' })
+      const prefix = rankMatch('blind', 'Blinding Lights', { artist: 'The Weeknd' })
+      const artist = rankMatch('weeknd', 'Blinding Lights', { artist: 'The Weeknd' })
+
+      expect(exact.tier).toBe(1)
+      expect(prefix.tier).toBe(2)
+      expect(artist.tier).toBe(5)
+      expect(exact.tier).toBeLessThan(prefix.tier)
+      expect(prefix.tier).toBeLessThan(artist.tier)
+    })
+
+    it('supports Kannada and non-Latin scripts preserving vowel signs and marks', () => {
+      expect(matchIndividualLetters('ಕನ್ನಡ', 'ಕನ್ನಡ ಹಾಡುಗಳು')).toBe(true)
+      expect(matchIndividualLetters('ಭಾವಗೀತೆಗಳು', 'ಭಾವಗೀತೆಗಳು')).toBe(true)
+      expect(matchIndividualLetters('ಹಾಡುಗಳು', 'ಕನ್ನಡ ಹಾಡುಗಳು')).toBe(true)
+      // Rank test
+      const kannadaRank = rankMatch('ಭಾವಗೀತೆಗಳು', 'ಭಾವಗೀತೆಗಳು')
+      expect(kannadaRank.tier).toBe(1)
+    })
+
+    it('normalizes Latin diacritics so that Beyonce matches Beyoncé', () => {
+      expect(matchIndividualLetters('Beyonce', 'Beyoncé')).toBe(true)
+      expect(matchIndividualLetters('beyonce', 'Beyoncé')).toBe(true)
+      expect(matchIndividualLetters('Beyoncé', 'Beyonce')).toBe(true)
+      const rank = rankMatch('Beyonce', 'Beyoncé')
+      expect(rank).not.toBeNull()
+      expect(rank.tier).toBe(1)
     })
   })
 
@@ -682,7 +788,7 @@ describe('DiscoverView Component', () => {
       expect(screen.queryByText('Bohemian Rhapsody')).not.toBeInTheDocument()
     })
 
-    it('searching with letters out of order or individual letters (e.g. "bldng lghts" or "bligh") matches and shows the song', async () => {
+    it('searching with prefix or ordered tokens matches and shows the song, while arbitrary anagrams do not match', async () => {
       global.fetch = vi.fn().mockImplementation(() =>
         Promise.resolve({ ok: true, json: async () => [] })
       )
@@ -710,15 +816,19 @@ describe('DiscoverView Component', () => {
 
       const searchInput = screen.getByTestId('discover-search-input')
 
-      // Test "bldng lghts"
-      fireEvent.change(searchInput, { target: { value: 'bldng lghts' } })
+      // Test valid prefix match "blind"
+      fireEvent.change(searchInput, { target: { value: 'blind' } })
       expect(screen.getByTestId('discover-songs-section')).toBeInTheDocument()
       expect(screen.getByText('Blinding Lights')).toBeInTheDocument()
 
-      // Test "bligh"
-      fireEvent.change(searchInput, { target: { value: 'bligh' } })
+      // Test ordered tokens "blind light"
+      fireEvent.change(searchInput, { target: { value: 'blind light' } })
       expect(screen.getByTestId('discover-songs-section')).toBeInTheDocument()
       expect(screen.getByText('Blinding Lights')).toBeInTheDocument()
+
+      // Test arbitrary anagram "bligh" does NOT match
+      fireEvent.change(searchInput, { target: { value: 'bligh' } })
+      expect(screen.queryByTestId('discover-songs-section')).not.toBeInTheDocument()
     })
 
     it('clicking the song calls onPlayTracks with [song], 0, false', async () => {
@@ -751,7 +861,7 @@ describe('DiscoverView Component', () => {
       })
 
       const searchInput = screen.getByTestId('discover-search-input')
-      fireEvent.change(searchInput, { target: { value: 'bligh' } })
+      fireEvent.change(searchInput, { target: { value: 'blind' } })
 
       const songRow = screen.getByTestId('discover-song-row-pop/Blinding Lights.mp3')
       expect(songRow).toBeInTheDocument()
@@ -803,7 +913,7 @@ describe('DiscoverView Component', () => {
       const searchInput = screen.getByTestId('discover-search-input')
 
       // Query that matches the song: empty state should NOT be rendered
-      fireEvent.change(searchInput, { target: { value: 'bligh' } })
+      fireEvent.change(searchInput, { target: { value: 'blind' } })
       expect(screen.queryByTestId('discover-empty-search')).not.toBeInTheDocument()
       expect(screen.getByTestId('discover-songs-section')).toBeInTheDocument()
 

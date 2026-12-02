@@ -189,6 +189,97 @@ describe('Empty Personal Library UX & Functionality', () => {
         expect(screen.getAllByText('Acoustic Dreams')[0]).toBeInTheDocument()
       })
     })
+
+    it('finds unsaved public playlists owned by another user in global search while keeping Sidebar scoped to owned/saved playlists', async () => {
+      localStorage.setItem('sangita_token', 'mock-token-discover-search')
+      localStorage.setItem('sangita_user', 'alex')
+      localStorage.setItem('sangita_role', 'user')
+
+      const unsavedPublicPlaylist = {
+        id: 'pub-road-trip',
+        name: 'Road Trip',
+        title: 'Road Trip',
+        owner: 'alice',
+        curator: 'alice',
+        visibility: 'public',
+        is_public: true,
+        is_owner: false,
+        is_saved: false,
+        track_count: 2,
+        tracks: ['Road/highway.mp3', 'Road/sunset.mp3']
+      }
+
+      global.fetch = vi.fn().mockImplementation((url) => {
+        if (url.includes('/api/me')) {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({ username: 'alex', role: 'user', rules: { allowed_playlists: ['*'] } })
+          })
+        }
+        if (url === '/api/playlists') {
+          return Promise.resolve({ ok: true, json: async () => ({}) })
+        }
+        if (url === '/api/user-playlists') {
+          return Promise.resolve({ ok: true, json: async () => ({ playlists: [] }) })
+        }
+        if (url === '/api/v2/playlists') {
+          return Promise.resolve({ ok: true, json: async () => [] })
+        }
+        if (url === '/api/v2/playlists?discover=true') {
+          return Promise.resolve({ ok: true, json: async () => [unsavedPublicPlaylist] })
+        }
+        if (url === '/api/v2/playlists/pub-road-trip') {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              ...unsavedPublicPlaylist,
+              tracks: [
+                { id: 'rt-1', track_path: 'Road/highway.mp3', title: 'Highway Drive', artist: 'Alice' },
+                { id: 'rt-2', track_path: 'Road/sunset.mp3', title: 'Sunset Cruise', artist: 'Alice' }
+              ]
+            })
+          })
+        }
+        if (url.includes('/api/durations') || url.includes('/api/favorites')) {
+          return Promise.resolve({ ok: true, json: async () => [] })
+        }
+        return Promise.resolve({ ok: true, json: async () => ({}) })
+      })
+
+      render(<App />)
+
+      await waitFor(() => {
+        expect(global.fetch).toHaveBeenCalledWith(
+          '/api/v2/playlists?discover=true',
+          expect.anything()
+        )
+      })
+
+      // Sidebar remains empty and Sidebar search must NOT show the unsaved public playlist
+      const sidebar = screen.getByTestId('sidebar')
+      expect(within(sidebar).queryByTestId('sidebar-playlist-Road Trip')).not.toBeInTheDocument()
+      fireEvent.change(within(sidebar).getByTestId('library-search-input'), { target: { value: 'Road Trip' } })
+      expect(within(sidebar).getByTestId('sidebar-empty-search')).toBeInTheDocument()
+      expect(within(sidebar).queryByText('Road Trip')).not.toBeInTheDocument()
+
+      // Global search finds the unsaved public playlist owned by another user
+      const globalSearchInput = screen.getByTestId('header-search-input')
+      fireEvent.change(globalSearchInput, { target: { value: 'Road Trip' } })
+
+      const playlistsSection = await screen.findByTestId('search-playlists-section')
+      expect(within(playlistsSection).getByText('Road Trip')).toBeInTheDocument()
+      expect(within(playlistsSection).getByText('2 tracks')).toBeInTheDocument()
+
+      // Clicking the unsaved public playlist opens and loads its tracks
+      fireEvent.click(within(playlistsSection).getByText('Road Trip'))
+
+      await waitFor(() => {
+        expect(screen.getByText('Highway Drive')).toBeInTheDocument()
+        expect(screen.getByText('Sunset Cruise')).toBeInTheDocument()
+      })
+      // Still not added to Sidebar as owned/saved
+      expect(within(sidebar).queryByTestId('sidebar-playlist-Road Trip')).not.toBeInTheDocument()
+    })
   })
 
   describe('Test 3: Discover View Functionality with Empty Library', () => {
@@ -379,7 +470,7 @@ describe('Empty Personal Library UX & Functionality', () => {
       // Verify POST save was called and toast is displayed
       await waitFor(() => {
         expect(postSaveCalled).toBe(true)
-        expect(screen.getByTestId('toast-notification')).toHaveTextContent(/Saved playlist to your library/i)
+        expect(screen.getByTestId('toast-notification')).toHaveTextContent(/Saved (?:playlist|"Indie Discoveries") to your library/i)
       })
 
       // 4. Personal library and Sidebar update:
@@ -396,7 +487,7 @@ describe('Empty Personal Library UX & Functionality', () => {
       // Verify DELETE save was called and remove toast displayed
       await waitFor(() => {
         expect(deleteSaveCalled).toBe(true)
-        expect(screen.getByTestId('toast-notification')).toHaveTextContent(/Removed playlist from your library/i)
+        expect(screen.getByTestId('toast-notification')).toHaveTextContent(/Removed (?:playlist|"Indie Discoveries") from your library/i)
       })
 
       // 6. Sidebar removes "Indie Discoveries" and reverts to empty state

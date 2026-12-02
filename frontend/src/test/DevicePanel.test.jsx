@@ -176,4 +176,45 @@ describe('DevicePanel Component', () => {
     fireEvent.click(retryBtn)
     expect(handleRetry).toHaveBeenCalled()
   })
+
+  it('keeps Retry button visible in panel-level failure banner when target device disconnects before transfer fails', () => {
+    const handleRetry = vi.fn()
+    const { rerender } = render(
+      <DevicePanel
+        devices={mockDevices}
+        myDeviceId="dev-1"
+        activeDeviceId="dev-2"
+        onTransfer={vi.fn()}
+        onClose={vi.fn()}
+        transferStatus="idle"
+      />
+    )
+
+    // Initiate transfer to dev-3 (Chrome on Tablet)
+    fireEvent.click(screen.getByTestId('transfer-btn-dev-3'))
+    expect(screen.getByText('Transferring playback to Chrome on Tablet...')).toBeInTheDocument()
+
+    // Target device dev-3 disconnects and transfer fails
+    const remainingDevices = mockDevices.filter(d => d.deviceId !== 'dev-3')
+    rerender(
+      <DevicePanel
+        devices={remainingDevices}
+        myDeviceId="dev-1"
+        activeDeviceId="dev-2"
+        onTransfer={vi.fn()}
+        onClose={vi.fn()}
+        transferStatus="failed"
+        retryTransfer={handleRetry}
+      />
+    )
+
+    const banner = screen.getByTestId('device-transfer-error-banner')
+    expect(banner).toHaveTextContent('Transfer failed. Please try again.')
+    const retryBtn = screen.getByTestId('device-transfer-retry-btn')
+    expect(retryBtn).toHaveTextContent('Retry')
+    expect(screen.getByText('Retry')).toBe(retryBtn)
+
+    fireEvent.click(retryBtn)
+    expect(handleRetry).toHaveBeenCalledTimes(1)
+  })
 })

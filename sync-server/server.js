@@ -340,9 +340,30 @@ io.on('connection', (socket) => {
 
   socket.on('TRANSFER_PLAYBACK', (data) => {
     if (!data || typeof data !== 'object') return;
-    const { targetDeviceId, playImmediately = true, positionMs, durationMs, trackId } = data;
+    const { targetDeviceId, playImmediately = true, positionMs, durationMs, trackId, attemptId } = data;
+    const normalizedAttemptId =
+      typeof attemptId === 'string' && attemptId.trim().length > 0 ? attemptId.trim() : null;
     const { userId, deviceId } = socket;
     if (!userId || !targetDeviceId) return;
+
+    const userDevs = inMemoryDevices.get(userId);
+    const targetDev = userDevs ? userDevs.get(targetDeviceId) : null;
+    const isLive = Boolean(targetDev && targetDev.socketId && io.sockets.sockets.get(targetDev.socketId));
+
+    if (!targetDev || !isLive) {
+      socket.emit('TRANSFER_FAILED', {
+        targetDeviceId,
+        error: 'Target device is offline or unavailable',
+        retryable: true,
+        ...(normalizedAttemptId ? { attemptId: normalizedAttemptId } : {}),
+      });
+      if (userDevs && targetDev && !isLive) {
+        userDevs.delete(targetDeviceId);
+        const devices = getDeviceList(userId);
+        io.to(userRoom).emit('DEVICE_LIST_UPDATED', { devices });
+      }
+      return;
+    }
 
     const currentSession = getRamSession(userId) || {};
     const effectiveTrackId = trackId || currentSession.trackId || '';
@@ -380,7 +401,11 @@ io.on('connection', (socket) => {
     setRamSession(userId, handoffState);
 
     // Broadcast handoff state to entire room (target begins playback, sender pauses)
-    io.to(userRoom).emit('PLAYBACK_STATE_CHANGED', handoffState);
+    // Echo attemptId only on the handoff reply itself so inMemorySessions never stores stale attempt IDs.
+    const broadcastHandoff = normalizedAttemptId
+      ? { ...handoffState, attemptId: normalizedAttemptId }
+      : handoffState;
+    io.to(userRoom).emit('PLAYBACK_STATE_CHANGED', broadcastHandoff);
     const devices = getDeviceList(userId);
     io.to(userRoom).emit('DEVICE_LIST_UPDATED', { devices });
     console.log(`[Transfer RAM] user=${userId} → device=${targetDeviceId} track="${handoffState.trackId}" pos=${handoffState.positionMs}ms`);

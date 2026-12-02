@@ -114,5 +114,72 @@ class TestSecurityAudit(unittest.TestCase):
         self.assertGreaterEqual(len(app_mod.SECRET_KEY), 32)
         self.assertNotEqual(app_mod.SECRET_KEY, "change-this-secret")
 
+    def test_token_ttl_validation(self):
+        """Phase 1: TOKEN_TTL defaults to 30 days (2,592,000s) and validates positive integer."""
+        # 1. Defaults when unset or blank
+        self.assertEqual(app_mod._load_and_validate_token_ttl(None), 2592000)
+        self.assertEqual(app_mod._load_and_validate_token_ttl(""), 2592000)
+        self.assertEqual(app_mod._load_and_validate_token_ttl("   "), 2592000)
+
+        # 2. Valid positive integers
+        self.assertEqual(app_mod._load_and_validate_token_ttl("3600"), 3600)
+        self.assertEqual(app_mod._load_and_validate_token_ttl(86400), 86400)
+        self.assertEqual(app_mod._load_and_validate_token_ttl("  604800  "), 604800)
+
+        # 3. Non-integer values raise descriptive ValueError
+        with self.assertRaises(ValueError) as ctx:
+            app_mod._load_and_validate_token_ttl("invalid_number")
+        self.assertIn("not a valid integer", str(ctx.exception))
+
+        with self.assertRaises(ValueError) as ctx:
+            app_mod._load_and_validate_token_ttl("30.5")
+        self.assertIn("not a valid integer", str(ctx.exception))
+
+        # 4. Zero and negative integers raise descriptive ValueError
+        with self.assertRaises(ValueError) as ctx:
+            app_mod._load_and_validate_token_ttl("0")
+        self.assertIn("must be a positive integer greater than 0", str(ctx.exception))
+
+        with self.assertRaises(ValueError) as ctx:
+            app_mod._load_and_validate_token_ttl("-3600")
+        self.assertIn("must be a positive integer greater than 0", str(ctx.exception))
+
+        # 5. Environment variable loading
+        orig_env = os.environ.get("TOKEN_TTL")
+        try:
+            os.environ["TOKEN_TTL"] = "7200"
+            self.assertEqual(app_mod._load_and_validate_token_ttl(), 7200)
+
+            os.environ["TOKEN_TTL"] = "-1"
+            with self.assertRaises(ValueError):
+                app_mod._load_and_validate_token_ttl()
+        finally:
+            if orig_env is None:
+                os.environ.pop("TOKEN_TTL", None)
+            else:
+                os.environ["TOKEN_TTL"] = orig_env
+
+    def test_expired_token_rejected_with_401(self):
+        """Phase 1: Expired session tokens return 401 Unauthorized."""
+        import base64
+        import hashlib
+        import hmac
+        import time
+
+        # Craft expired token for user sec_tester
+        payload = json.dumps({"u": "sec_tester", "exp": int(time.time()) - 100})
+        b64 = base64.urlsafe_b64encode(payload.encode()).decode()
+        sig = hmac.new(app_mod.SECRET_KEY.encode(), b64.encode(), hashlib.sha256).hexdigest()
+        expired_token = f"{b64}.{sig}"
+
+        # 1. Bearer header with expired token
+        res = self.client.get('/api/me', headers={'Authorization': f'Bearer {expired_token}'})
+        self.assertEqual(res.status_code, 401)
+        self.assertEqual(res.get_json(), {"error": "Unauthorized"})
+
+        # 2. Query param with expired token
+        res_stream = self.client.get(f'/api/stream/nonexistent.mp3?token={expired_token}')
+        self.assertEqual(res_stream.status_code, 401)
+
 if __name__ == '__main__':
     unittest.main()

@@ -51,6 +51,7 @@ export function useDeviceSync({ token, audioRef, isPlaying, onRemoteCommand, get
   const [isConnected,    setIsConnected]    = useState(false);
   const [connectError,   setConnectError]   = useState(null);
   const [transferStatus, setTransferStatus] = useState('idle'); // 'idle' | 'transferring' | 'failed'
+  const [pendingTargetDeviceId, setPendingTargetDeviceId] = useState(null);
 
   const socketRef          = useRef(null);
   const isActiveRef        = useRef(true);
@@ -59,6 +60,8 @@ export function useDeviceSync({ token, audioRef, isPlaying, onRemoteCommand, get
   const heartbeatRef       = useRef(null);
   const transferTimeoutRef = useRef(null);
   const pendingTransferRef = useRef(null);
+  const transferSeqRef     = useRef(0);
+  const failedTargetRef    = useRef(null);
   const lastTargetRef      = useRef(null);
   const deviceId           = useRef(getOrCreateDeviceId());
   const onRemoteCmdRef     = useRef(onRemoteCommand);
@@ -74,6 +77,19 @@ export function useDeviceSync({ token, audioRef, isPlaying, onRemoteCommand, get
       setIsConnecting(false);
       setIsConnected(false);
       setConnectError(null);
+      setDevices([]);
+      setSyncState(null);
+      setIsActiveDevice(true);
+      isActiveRef.current = true;
+      setTransferStatus('idle');
+      setPendingTargetDeviceId(null);
+      if (transferTimeoutRef.current) {
+        clearTimeout(transferTimeoutRef.current);
+        transferTimeoutRef.current = null;
+      }
+      pendingTransferRef.current = null;
+      failedTargetRef.current = null;
+      lastTargetRef.current = null;
       return;
     }
     setIsConnecting(true);
@@ -143,23 +159,62 @@ export function useDeviceSync({ token, audioRef, isPlaying, onRemoteCommand, get
       setDevices(curList);
       setSyncState(prev => {
         if (!prev) return prev;
+        if (pendingTransferRef.current) return prev;
         const activeOnline = prev.activeDeviceId && curList.some(d => d.deviceId === prev.activeDeviceId);
         if (!activeOnline && curList.length > 0 && curList[0].deviceId === deviceId.current) {
           setIsActiveDevice(true);
+          isActiveRef.current = true;
           return { ...prev, activeDeviceId: deviceId.current, updatedAt: Date.now() };
         }
         return prev;
       });
     });
+    socket.on('TRANSFER_FAILED', (errData) => {
+      const pending = pendingTransferRef.current;
+      if (!pending) return;
+      if (errData?.targetDeviceId && errData.targetDeviceId !== pending.targetDeviceId) {
+        return;
+      }
+      const incomingAttemptId =
+        typeof errData?.attemptId === 'string' && errData.attemptId.trim().length > 0
+          ? errData.attemptId.trim()
+          : null;
+      if (incomingAttemptId && incomingAttemptId !== pending.attemptId) {
+        return;
+      }
+      if (transferTimeoutRef.current) {
+        clearTimeout(transferTimeoutRef.current);
+        transferTimeoutRef.current = null;
+      }
+      const { targetDeviceId } = pending;
+      pendingTransferRef.current = null;
+      failedTargetRef.current = targetDeviceId;
+      setPendingTargetDeviceId(null);
+      setIsActiveDevice(isActiveRef.current);
+      setTransferStatus('failed');
+    });
+
     socket.on('PLAYBACK_STATE_CHANGED', (state) => {
-      // Check if this confirms an in-flight transfer
-      if (pendingTransferRef.current && (state?.activeDeviceId === pendingTransferRef.current.targetDeviceId || state?.isTransferHandoff)) {
+      // Only confirm pending transfer when server reports a transfer handoff for the
+      // requested targetDeviceId with a matching attemptId or (legacy) our originDeviceId.
+      const pending = pendingTransferRef.current;
+      const incomingAttemptId =
+        typeof state?.attemptId === 'string' && state.attemptId.trim().length > 0
+          ? state.attemptId.trim()
+          : null;
+      const isTransferHandoff = Boolean(state?.isTransferHandoff);
+      const attemptMatches = incomingAttemptId
+        ? incomingAttemptId === pending?.attemptId
+        : state?.originDeviceId === deviceId.current;
+      if (pending && isTransferHandoff && state?.activeDeviceId === pending.targetDeviceId && attemptMatches) {
         if (transferTimeoutRef.current) {
           clearTimeout(transferTimeoutRef.current);
           transferTimeoutRef.current = null;
         }
         pendingTransferRef.current = null;
-        setTransferStatus('idle');
+        failedTargetRef.current = null;
+        setPendingTargetDeviceId(null);
+        setTransferStatus('success');
       }
 
       // The server also sends the authoritative handoff to the requester.
@@ -237,10 +292,13 @@ export function useDeviceSync({ token, audioRef, isPlaying, onRemoteCommand, get
   const transferPlayback = useCallback((targetDeviceId, targetTrackId) => {
     console.log('[transferPlayback] target:', targetDeviceId, 'myId:', deviceId.current, 'trackId:', targetTrackId);
     lastTargetRef.current = targetDeviceId;
+    failedTargetRef.current = null;
 
     // Save rollback snapshot
     const wasActive = isActiveRef.current;
     const previousSyncState = syncStateRef.current;
+    const requestId = ++transferSeqRef.current;
+    const attemptId = `${deviceId.current}-${requestId}-${Date.now()}`;
 
     if (transferTimeoutRef.current) {
       clearTimeout(transferTimeoutRef.current);
@@ -249,16 +307,19 @@ export function useDeviceSync({ token, audioRef, isPlaying, onRemoteCommand, get
 
     pendingTransferRef.current = {
       targetDeviceId,
+      requestId,
+      attemptId,
       rollbackState: {
         wasActive,
         previousSyncState,
       },
     };
+    setPendingTargetDeviceId(targetDeviceId);
     setTransferStatus('transferring');
 
-    const isBecomingActive = targetDeviceId === deviceId.current;
-    setIsActiveDevice(isBecomingActive);
-    isActiveRef.current = isBecomingActive;
+    // Preserve current active ownership until server confirmation arrives
+    setIsActiveDevice(wasActive);
+    isActiveRef.current = wasActive;
 
     // Extract exact current playback position if this device was active
     let currentPosMs = undefined;
@@ -277,13 +338,15 @@ export function useDeviceSync({ token, audioRef, isPlaying, onRemoteCommand, get
     if (socketRef.current) {
       socketRef.current.emit('TRANSFER_PLAYBACK', {
         targetDeviceId,
+        attemptId,
         positionMs: currentPosMs,
         durationMs: currentDurMs,
         trackId: currentTrackId,
       });
       setSyncState(prev => {
+        const confirmedActiveDeviceId = prev?.activeDeviceId ?? (wasActive ? deviceId.current : null);
         const base = prev || {
-          activeDeviceId: targetDeviceId,
+          activeDeviceId: confirmedActiveDeviceId,
           trackId: currentTrackId || null,
           positionMs: currentPosMs ?? 0,
           durationMs: currentDurMs ?? 0,
@@ -293,26 +356,39 @@ export function useDeviceSync({ token, audioRef, isPlaying, onRemoteCommand, get
           isShuffle: false,
         };
         const updatedPos = currentPosMs !== undefined ? currentPosMs : base.positionMs;
-        return { ...base, activeDeviceId: targetDeviceId,
+        return {
+          ...base,
+          activeDeviceId: confirmedActiveDeviceId,
           trackId: currentTrackId || base.trackId,
-          positionMs: updatedPos, durationMs: currentDurMs ?? base.durationMs,
+          positionMs: updatedPos,
+          durationMs: currentDurMs ?? base.durationMs,
           isPlaying: wasActive && audioRef.current ? !audioRef.current.paused && !audioRef.current.ended : base.isPlaying,
-          updatedAt: Date.now() };
+          updatedAt: Date.now(),
+        };
       });
     }
 
-    // 6-second transfer timeout that rolls back optimistic state if confirmation is not received
-    transferTimeoutRef.current = setTimeout(() => {
-      if (pendingTransferRef.current) {
-        const { rollbackState } = pendingTransferRef.current;
-        setIsActiveDevice(rollbackState.wasActive);
-        isActiveRef.current = rollbackState.wasActive;
-        setSyncState(rollbackState.previousSyncState);
-        setTransferStatus('failed');
-        pendingTransferRef.current = null;
-      }
-      transferTimeoutRef.current = null;
-    }, 6000);
+    // 6-second transfer timeout if confirmation is not received
+    if (
+      pendingTransferRef.current?.attemptId === attemptId &&
+      pendingTransferRef.current?.requestId === requestId
+    ) {
+      transferTimeoutRef.current = setTimeout(() => {
+        if (
+          pendingTransferRef.current &&
+          pendingTransferRef.current.attemptId === attemptId &&
+          pendingTransferRef.current.requestId === requestId
+        ) {
+          const { targetDeviceId: timedOutTarget } = pendingTransferRef.current;
+          pendingTransferRef.current = null;
+          failedTargetRef.current = timedOutTarget;
+          setPendingTargetDeviceId(null);
+          setIsActiveDevice(isActiveRef.current);
+          setTransferStatus('failed');
+        }
+        transferTimeoutRef.current = null;
+      }, 6000);
+    }
   }, [audioRef]);
 
   const sendRemoteControl = useCallback((command) => {
@@ -327,8 +403,9 @@ export function useDeviceSync({ token, audioRef, isPlaying, onRemoteCommand, get
     transferPlayback(deviceId.current, explicitTrackId);
   }, [transferPlayback]);
   const retryTransfer = useCallback(() => {
-    if (lastTargetRef.current) {
-      transferPlayback(lastTargetRef.current);
+    const target = failedTargetRef.current || lastTargetRef.current;
+    if (target) {
+      transferPlayback(target);
     }
   }, [transferPlayback]);
   const getMyDeviceId = useCallback(() => deviceId.current, []);
@@ -348,7 +425,7 @@ export function useDeviceSync({ token, audioRef, isPlaying, onRemoteCommand, get
     broadcastState, transferPlayback, sendRemoteControl,
     claimActiveDevice, getMyDeviceId,
     isConnecting, isConnected, connectError,
-    transferStatus, retryTransfer,
+    transferStatus, pendingTargetDeviceId, retryTransfer,
     reconnect,
   };
 }

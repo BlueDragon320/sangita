@@ -10,6 +10,7 @@ export default function DevicePanel({
   retryTransfer,
 }) {
   const [transferringId, setTransferringId] = useState(null)
+  const [transferTargetName, setTransferTargetName] = useState('')
   const [statusAnnouncement, setStatusAnnouncement] = useState('')
   const prevActiveIdRef = useRef(activeDeviceId)
   const panelRef = useRef(null)
@@ -74,42 +75,55 @@ export default function DevicePanel({
 
   // Track active device transitions to confirm transfer
   useEffect(() => {
-    if (transferringId && activeDeviceId === transferringId) {
-      const activeDev = devices?.find(d => d.deviceId === activeDeviceId)
-      setStatusAnnouncement(`Playback transferred to ${activeDev?.deviceName || 'selected device'}`)
-      setTransferringId(null)
+    // Do NOT display "Playback transferred" or clear targetDeviceId while transferring
+    if (transferStatus === 'transferring') {
+      return
     }
-    prevActiveIdRef.current = activeDeviceId
-  }, [activeDeviceId, transferringId, devices])
-
-  // Update announcement on transfer failure
-  useEffect(() => {
+    // Only show transferred message when confirmed (transferStatus === 'success')
+    if (transferStatus === 'success') {
+      const confirmedId = transferringId || activeDeviceId
+      const activeDev = devices?.find(d => d.deviceId === confirmedId)
+      setStatusAnnouncement(`Playback transferred to ${activeDev?.deviceName || transferTargetName || 'selected device'}`)
+      setTransferringId(null)
+      setTransferTargetName('')
+      return
+    }
+    // When transferStatus === 'failed', keep targetDeviceId so the retry button is visible and actionable
     if (transferStatus === 'failed') {
       setStatusAnnouncement('Transfer failed. Please try again.')
-    } else if (transferStatus === 'idle' && transferringId && activeDeviceId === transferringId) {
-      setTransferringId(null)
+      return
     }
-  }, [transferStatus, transferringId, activeDeviceId])
+  }, [transferStatus, activeDeviceId, transferringId, transferTargetName, devices])
 
   if (!devices) return null
 
   const handleTransferClick = (deviceId) => {
     const target = devices?.find(d => d.deviceId === deviceId)
     setTransferringId(deviceId)
+    setTransferTargetName(target?.deviceName || '')
     setStatusAnnouncement(`Transferring playback to ${target?.deviceName || 'device'}...`)
     onTransfer?.(deviceId)
   }
 
   const handleRetryClick = (deviceId) => {
     const target = devices?.find(d => d.deviceId === deviceId)
+    const targetName = target?.deviceName || transferTargetName || 'device'
     setTransferringId(deviceId)
-    setStatusAnnouncement(`Retrying transfer to ${target?.deviceName || 'device'}...`)
+    if (target?.deviceName) {
+      setTransferTargetName(target.deviceName)
+    }
+    setStatusAnnouncement(`Retrying transfer to ${targetName}...`)
     if (retryTransfer) {
       retryTransfer()
     } else {
       onTransfer?.(deviceId)
     }
   }
+
+  const isTargetInDevices = Boolean(
+    transferringId && devices.some(d => d.deviceId === transferringId)
+  )
+  const showPanelFailureBanner = transferStatus === 'failed' && !isTargetInDevices
 
   return (
     <>
@@ -140,15 +154,28 @@ export default function DevicePanel({
             <CloseIcon />
           </button>
         </div>
+        {showPanelFailureBanner && (
+          <div className="device-panel-error-banner" role="alert" data-testid="device-transfer-error-banner">
+            <span className="device-panel-error-text">Transfer failed. Please try again.</span>
+            <button
+              type="button"
+              className="device-transfer-btn device-transfer-btn-failed"
+              onClick={() => handleRetryClick(transferringId)}
+              data-testid="device-transfer-retry-btn"
+            >
+              Retry
+            </button>
+          </div>
+        )}
         <div className="device-panel-list">
           {devices.length === 0 ? (
             <div className="device-panel-empty">No other devices found</div>
           ) : (
             devices.map(device => {
               const isMe = device.deviceId === myDeviceId
-              const isActive = device.deviceId === activeDeviceId
-              const isThisDeviceTransferring = transferringId === device.deviceId && transferStatus !== 'failed'
+              const isThisDeviceTransferring = transferringId === device.deviceId && transferStatus !== 'failed' && transferStatus !== 'success'
               const isThisDeviceFailed = transferringId === device.deviceId && transferStatus === 'failed'
+              const isActive = device.deviceId === activeDeviceId && !isThisDeviceTransferring
 
               let statusText = 'Connected'
               if (isMe && isActive) {

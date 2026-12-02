@@ -1,5 +1,13 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import './DiscoverView.css'
+import {
+  matchIndividualLetters,
+  rankMatch,
+  compareSearchResults,
+  normalizeSearchText
+} from '../utils/searchEngine.js'
+
+export { matchIndividualLetters }
 
 function strHue(str) {
   let h = 0
@@ -12,77 +20,6 @@ function formatDuration(sec) {
   const m = Math.floor(sec / 60)
   const s = Math.floor(sec % 60)
   return `${m}:${s.toString().padStart(2, '0')}`
-}
-
-export function matchIndividualLetters(query, ...fields) {
-  if (!query || typeof query !== 'string') return true
-  const q = query.trim().toLowerCase()
-  if (!q) return true
-
-  const targets = fields
-    .filter(f => f != null && f !== false)
-    .map(f => String(f).toLowerCase())
-  if (targets.length === 0) return false
-
-  const combined = targets.join(' ')
-
-  const checkSingle = (term, targetStr) => {
-    if (!term) return true
-    // a) Exact substring match: target.includes(q)
-    if (targetStr.includes(term)) return true
-
-    // b) Sequential subsequence match: characters in query appear in target in sequential order
-    let sIdx = 0
-    for (let i = 0; i < targetStr.length && sIdx < term.length; i++) {
-      if (targetStr[i] === term[sIdx]) {
-        sIdx++
-      }
-    }
-    if (sIdx === term.length) return true
-
-    // c) Individual letter multiset match: every non-whitespace character in the query exists in the target string(s)
-    const termCounts = {}
-    let nonWsCount = 0
-    for (let i = 0; i < term.length; i++) {
-      const ch = term[i]
-      if (ch === ' ' || ch === '\t' || ch === '\n') continue
-      termCounts[ch] = (termCounts[ch] || 0) + 1
-      nonWsCount++
-    }
-    if (nonWsCount === 0) return true
-
-    const targetCounts = {}
-    for (let i = 0; i < targetStr.length; i++) {
-      const ch = targetStr[i]
-      if (ch === ' ' || ch === '\t' || ch === '\n') continue
-      targetCounts[ch] = (targetCounts[ch] || 0) + 1
-    }
-
-    for (const ch in termCounts) {
-      if ((targetCounts[ch] || 0) < termCounts[ch]) {
-        return false
-      }
-    }
-    return true
-  }
-
-  // 1. Direct exact substring match against combined target fields
-  if (combined.includes(q)) return true
-
-  // 2. Token-based word match: all query tokens must match either as substring or word prefix or individual letters in the combined targets
-  const rawTokens = q.split(/\s+/).filter(Boolean)
-  const alphaTokens = rawTokens.filter(t => /[a-z0-9]/i.test(t))
-  const tokens = alphaTokens.length > 0 ? alphaTokens : rawTokens
-
-  if (tokens.length > 0) {
-    const allTokensMatch = tokens.every(token => checkSingle(token, combined))
-    if (allTokensMatch) return true
-  }
-
-  // 3. Fallback check for single full query string against combined (subsequence or multiset)
-  if (checkSingle(q, combined)) return true
-
-  return false
 }
 
 export function isPlaylistName(name) {
@@ -479,7 +416,8 @@ export default function DiscoverView({
   onToggleFavorite,
   onAddToPlaylist,
   onDownloadTrack,
-  onToast
+  onToast,
+  onLogout
 }) {
   const [searchFilter, setSearchFilter] = useState('')
   const [v2Artists, setV2Artists] = useState([])
@@ -488,22 +426,51 @@ export default function DiscoverView({
   const [savedArtists, setSavedArtists] = useState(new Set())
   const [loading, setLoading] = useState(true)
 
+  const activeTokenRef = useRef(token)
+  activeTokenRef.current = token
+  const abortControllerRef = useRef(null)
+
   // Fetch from /api/v2/artists and /api/v2/playlists?discover=true
   useEffect(() => {
     let isMounted = true
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort()
+    }
+    const controller = new AbortController()
+    abortControllerRef.current = controller
+    const reqToken = token
+    const signal = controller.signal
+
+    setV2Artists([])
+    setV2Playlists([])
+    setSavedPlaylists(new Set())
+    setSavedArtists(new Set())
+
     async function loadData() {
       setLoading(true)
       try {
-        const headers = token ? { Authorization: `Bearer ${token}` } : {}
+        const headers = reqToken ? { Authorization: `Bearer ${reqToken}` } : {}
 
         const [artRes, plRes] = await Promise.allSettled([
-          fetch('/api/v2/artists', { headers }),
-          fetch('/api/v2/playlists?discover=true', { headers })
+          fetch('/api/v2/artists', { headers, signal }),
+          fetch('/api/v2/playlists?discover=true', { headers, signal })
         ])
 
-        if (isMounted && artRes.status === 'fulfilled' && artRes.value.ok) {
+        if (!isMounted || signal.aborted || activeTokenRef.current !== reqToken) return
+
+        const artUnauthorized = artRes.status === 'fulfilled' && (artRes.value.status === 401 || artRes.value.status === 403)
+        const plUnauthorized = plRes.status === 'fulfilled' && (plRes.value.status === 401 || plRes.value.status === 403)
+        if (artUnauthorized || plUnauthorized) {
+          if (activeTokenRef.current === reqToken && !signal.aborted) {
+            onLogout?.()
+          }
+          return
+        }
+
+        if (artRes.status === 'fulfilled' && artRes.value.ok) {
           try {
             const data = await artRes.value.json()
+            if (!isMounted || signal.aborted || activeTokenRef.current !== reqToken) return
             if (Array.isArray(data)) {
               setV2Artists(data)
             } else if (Array.isArray(data?.artists)) {
@@ -512,9 +479,10 @@ export default function DiscoverView({
           } catch {}
         }
 
-        if (isMounted && plRes.status === 'fulfilled' && plRes.value.ok) {
+        if (plRes.status === 'fulfilled' && plRes.value.ok) {
           try {
             const data = await plRes.value.json()
+            if (!isMounted || signal.aborted || activeTokenRef.current !== reqToken) return
             if (Array.isArray(data)) {
               setV2Playlists(data)
             } else if (Array.isArray(data?.playlists)) {
@@ -523,15 +491,26 @@ export default function DiscoverView({
           } catch {}
         }
       } catch (err) {
+        if (err?.name === 'AbortError') return
+        if (!isMounted || signal.aborted || activeTokenRef.current !== reqToken) return
+        if (err?.status === 401 || err?.status === 403) {
+          onLogout?.()
+          return
+        }
         console.warn('[DiscoverView] Fetch error:', err)
       } finally {
-        if (isMounted) setLoading(false)
+        if (isMounted && !signal.aborted && activeTokenRef.current === reqToken) {
+          setLoading(false)
+        }
       }
     }
 
     loadData()
-    return () => { isMounted = false }
-  }, [token])
+    return () => {
+      isMounted = false
+      controller.abort()
+    }
+  }, [token, onLogout])
 
   useEffect(() => {
     if (Array.isArray(propSavedArtists) && propSavedArtists.length > 0) {
@@ -805,41 +784,120 @@ export default function DiscoverView({
   const filteredArtists = useMemo(() => {
     if (!q) return discoverableArtists
     const hasArtistKeyword = /\b(artist|artists|singer|band)\b/i.test(searchFilter)
-    return discoverableArtists.filter(a =>
-      matchIndividualLetters(searchFilter, a.name, hasArtistKeyword ? 'artist' : null)
-    )
+    const normQ = normalizeSearchText(searchFilter)
+    const matches = []
+    for (const a of discoverableArtists) {
+      const rank = rankMatch(searchFilter, a.name, { keyword: hasArtistKeyword ? 'artist' : null })
+      if (rank !== null) {
+        matches.push({
+          ...a,
+          matchTier: rank.tier,
+          matchTitle: a.name,
+          matchId: a.id || a.name
+        })
+      }
+    }
+    matches.sort((a, b) => compareSearchResults(a, b, normQ))
+    return matches
   }, [discoverableArtists, searchFilter, q])
 
   const filteredSharedPlaylists = useMemo(() => {
     if (!q) return sharedPlaylists
     const hasPlaylistKeyword = /\b(playlist|playlists)\b/i.test(searchFilter)
-    return sharedPlaylists.filter(p =>
-      matchIndividualLetters(searchFilter, p.name, p.curator, p.title, p.description, hasPlaylistKeyword ? 'playlist' : null)
-    )
+    const normQ = normalizeSearchText(searchFilter)
+    const matches = []
+    for (const p of sharedPlaylists) {
+      const title = p.title || p.name || ''
+      const rank = rankMatch(searchFilter, title, {
+        curator: p.curator,
+        description: p.description,
+        keyword: hasPlaylistKeyword ? 'playlist' : null
+      })
+      if (rank !== null) {
+        matches.push({
+          ...p,
+          matchTier: rank.tier,
+          matchTitle: title,
+          matchId: p.id || title
+        })
+      }
+    }
+    matches.sort((a, b) => compareSearchResults(a, b, normQ))
+    return matches
   }, [sharedPlaylists, searchFilter, q])
 
   const filteredPublicPlaylists = useMemo(() => {
     if (!q) return publicPlaylists
     const hasPlaylistKeyword = /\b(playlist|playlists)\b/i.test(searchFilter)
-    return publicPlaylists.filter(p =>
-      matchIndividualLetters(searchFilter, p.name, p.curator, p.title, p.description, hasPlaylistKeyword ? 'playlist' : null)
-    )
+    const normQ = normalizeSearchText(searchFilter)
+    const matches = []
+    for (const p of publicPlaylists) {
+      const title = p.title || p.name || ''
+      const rank = rankMatch(searchFilter, title, {
+        curator: p.curator,
+        description: p.description,
+        keyword: hasPlaylistKeyword ? 'playlist' : null
+      })
+      if (rank !== null) {
+        matches.push({
+          ...p,
+          matchTier: rank.tier,
+          matchTitle: title,
+          matchId: p.id || title
+        })
+      }
+    }
+    matches.sort((a, b) => compareSearchResults(a, b, normQ))
+    return matches
   }, [publicPlaylists, searchFilter, q])
 
   const filteredFolderPlaylists = useMemo(() => {
     if (!q) return folderPlaylists
     const hasPlaylistKeyword = /\b(playlist|playlists)\b/i.test(searchFilter)
-    return folderPlaylists.filter(p =>
-      matchIndividualLetters(searchFilter, p.name, hasPlaylistKeyword ? 'playlist' : null)
-    )
+    const normQ = normalizeSearchText(searchFilter)
+    const matches = []
+    for (const p of folderPlaylists) {
+      const title = p.title || p.name || ''
+      const rank = rankMatch(searchFilter, title, {
+        keyword: hasPlaylistKeyword ? 'playlist' : null
+      })
+      if (rank !== null) {
+        matches.push({
+          ...p,
+          matchTier: rank.tier,
+          matchTitle: title,
+          matchId: p.id || title
+        })
+      }
+    }
+    matches.sort((a, b) => compareSearchResults(a, b, normQ))
+    return matches
   }, [folderPlaylists, searchFilter, q])
 
   const filteredSongs = useMemo(() => {
     if (!q) return []
     const hasSongKeyword = /\b(song|songs|track|tracks)\b/i.test(searchFilter)
-    return discoverableSongs.filter(song =>
-      matchIndividualLetters(searchFilter, song.title, song.name, song.artist, song.album, song.path, hasSongKeyword ? 'song' : null)
-    )
+    const normQ = normalizeSearchText(searchFilter)
+    const matches = []
+    for (const song of discoverableSongs) {
+      const title = song.title || song.name || ''
+      const rank = rankMatch(searchFilter, title, {
+        artist: song.artist,
+        album: song.album,
+        path: song.path,
+        keyword: hasSongKeyword ? 'song' : null
+      })
+      if (rank !== null) {
+        matches.push({
+          ...song,
+          matchTier: rank.tier,
+          matchTitle: title,
+          matchId: song.path || song.id
+        })
+      }
+    }
+    matches.sort((a, b) => compareSearchResults(a, b, normQ))
+    return matches
   }, [discoverableSongs, searchFilter, q])
 
   // Helper to map paths to playable track objects
@@ -878,6 +936,8 @@ export default function DiscoverView({
 
   const handleSavePlaylist = useCallback(async (e, pl) => {
     e.stopPropagation()
+    const reqToken = token
+    const reqSignal = abortControllerRef.current?.signal
     const plKey = pl.id || pl.name
     const isCurrentlySaved = Boolean(pl.is_saved || savedPlaylists.has(plKey))
     const nextSaved = !isCurrentlySaved
@@ -887,19 +947,35 @@ export default function DiscoverView({
         const method = nextSaved ? 'POST' : 'DELETE'
         const res = await fetch(`/api/v2/playlists/${encodeURIComponent(pl.id)}/save`, {
           method,
-          headers: token ? {
-            Authorization: `Bearer ${token}`
-          } : {}
+          headers: reqToken ? {
+            Authorization: `Bearer ${reqToken}`
+          } : {},
+          signal: reqSignal
         })
+        if (activeTokenRef.current !== reqToken || reqSignal?.aborted) return
+        if (res.status === 401 || res.status === 403) {
+          if (activeTokenRef.current === reqToken && !reqSignal?.aborted) {
+            onLogout?.()
+          }
+          return
+        }
         if (!res.ok) {
           console.warn('Failed to toggle playlist save:', res.status, res.statusText)
           return
         }
       } catch (err) {
+        if (err?.name === 'AbortError') return
+        if (activeTokenRef.current !== reqToken || reqSignal?.aborted) return
+        if (err?.status === 401 || err?.status === 403) {
+          onLogout?.()
+          return
+        }
         console.warn('Failed to toggle playlist save:', err)
         return
       }
     }
+
+    if (activeTokenRef.current !== reqToken || reqSignal?.aborted) return
 
     setSavedPlaylists(prev => {
       const next = new Set(prev)
@@ -909,7 +985,7 @@ export default function DiscoverView({
     })
 
     setV2Playlists(prev => prev.map(p => {
-      if ((p.id && p.id === pl.id) || p.name === pl.name) {
+      if (pl.id ? p.id === pl.id : (!p.id && p.name === pl.name)) {
         return { ...p, is_saved: nextSaved }
       }
       return p
@@ -919,10 +995,12 @@ export default function DiscoverView({
     if (handler) {
       handler(pl, nextSaved)
     }
-  }, [token, savedPlaylists, onSavePlaylist, onToggleSave])
+  }, [token, savedPlaylists, onSavePlaylist, onToggleSave, onLogout])
 
   const handleSaveArtist = useCallback(async (e, artist) => {
     e.stopPropagation()
+    const reqToken = token
+    const reqSignal = abortControllerRef.current?.signal
     const artistKey = artist.id || artist.name
     const isCurrentlySaved = Boolean(artist.is_saved || savedArtists.has(artistKey))
     const nextSaved = !isCurrentlySaved
@@ -932,18 +1010,34 @@ export default function DiscoverView({
         const method = nextSaved ? 'POST' : 'DELETE'
         const response = await fetch(`/api/v2/artists/${encodeURIComponent(artist.id)}/save`, {
           method,
-          headers: token ? {
-            Authorization: `Bearer ${token}`
-          } : {}
+          headers: reqToken ? {
+            Authorization: `Bearer ${reqToken}`
+          } : {},
+          signal: reqSignal
         })
+        if (activeTokenRef.current !== reqToken || reqSignal?.aborted) return
+        if (response.status === 401 || response.status === 403) {
+          if (activeTokenRef.current === reqToken && !reqSignal?.aborted) {
+            onLogout?.()
+          }
+          return
+        }
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
       } catch (err) {
+        if (err?.name === 'AbortError') return
+        if (activeTokenRef.current !== reqToken || reqSignal?.aborted) return
+        if (err?.status === 401 || err?.status === 403) {
+          onLogout?.()
+          return
+        }
         console.warn('Failed to toggle artist save:', err)
         return
       }
     } else {
       return
     }
+
+    if (activeTokenRef.current !== reqToken || reqSignal?.aborted) return
 
     setSavedArtists(prev => {
       const next = new Set(prev)
@@ -956,7 +1050,7 @@ export default function DiscoverView({
     })
 
     setV2Artists(prev => prev.map(a => {
-      if ((a.id && a.id === artist.id) || a.name === artist.name) {
+      if (artist.id ? a.id === artist.id : (!a.id && a.name === artist.name)) {
         return { ...a, is_saved: nextSaved }
       }
       return a
@@ -966,7 +1060,7 @@ export default function DiscoverView({
     if (handler) {
       handler(artist, nextSaved)
     }
-  }, [token, savedArtists, onToggleSaveArtist, onSaveArtist, onSavePlaylist, onToggleSave])
+  }, [token, savedArtists, onToggleSaveArtist, onSaveArtist, onSavePlaylist, onToggleSave, onLogout])
 
   return (
     <div className="discover-view" data-testid="discover-view">

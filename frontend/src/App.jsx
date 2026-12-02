@@ -167,6 +167,7 @@ import CreatePlaylistModal from './components/CreatePlaylistModal.jsx'
 import LyricsView from './components/LyricsView.jsx'
 import ErrorBoundary from './components/ErrorBoundary.jsx'
 import DiscoverView, { matchIndividualLetters, ArtistAvatar, PlaylistThumb, isArtistName, isPlaylistName } from './components/DiscoverView.jsx'
+import { rankMatch, compareSearchResults, normalizeSearchText } from './utils/searchEngine.js'
 import ArtistDetailView from './components/ArtistDetailView.jsx'
 
 export default function App() {
@@ -184,7 +185,10 @@ export default function App() {
   const [activePlaylistMeta, setActivePlaylistMeta] = useState(null)
   const [folderClassifications, setFolderClassifications] = useState({})
   const [userPlaylists, setUserPlaylists] = useState([])
+  const userPlaylistsRef = useRef(userPlaylists)
+  userPlaylistsRef.current = userPlaylists
   const [playlistMetadata, setPlaylistMetadata] = useState({})
+  const [discoverPlaylists, setDiscoverPlaylists] = useState([])
   const [savedArtists, setSavedArtists] = useState([])
   const [savedTracks, setSavedTracks] = useState([])
   const [view,            setView]            = useState(() => {
@@ -234,6 +238,9 @@ export default function App() {
   }, [toastNotification])
 
   const audioRef     = useRef(null)
+  const activeAuthTokenRef = useRef(token)
+  activeAuthTokenRef.current = token
+  const accountAbortControllerRef = useRef(null)
   const shuffleRef = useRef({ signature: '', remaining: [], history: [], forward: [] })
   const queueRef     = useRef([])
   const indexRef     = useRef(-1)
@@ -256,26 +263,31 @@ export default function App() {
   const lastDurRef    = useRef(-1)
   const lastPlayingRef = useRef(null)
 
-  const searchResults = useMemo(() => {
-    if (!searchQuery.trim()) return [];
-    const results = [];
+  const normalizedSearchTracks = useMemo(() => {
+    const list = [];
     const seenPaths = new Set();
-    const hasSongKeyword = /\b(song|songs|track|tracks)\b/i.test(searchQuery);
 
     for (const [plName, paths] of Object.entries(playlists || {})) {
       (paths || []).forEach((p, i) => {
+        if (!p || seenPaths.has(p)) return;
         seenPaths.add(p);
         const trackName = p.split('/').pop().replace(/\.[^/.]+$/, '');
         const metadata = trackMetadata[p] || {};
-        if (matchIndividualLetters(searchQuery, trackName, plName, metadata.title, metadata.artist, metadata.album, p, hasSongKeyword ? 'song' : null)) {
-          results.push({
-            id: `search-${plName}-${i}`,
-            path: p,
-            name: metadata.title || trackName,
-            artist: metadata.artist,
-            playlist: plName
-          });
-        }
+        const title = metadata.title || trackName;
+        list.push({
+          id: `search-${plName}-${i}`,
+          path: p,
+          name: title,
+          title: title,
+          artist: metadata.artist || '',
+          album: metadata.album || '',
+          folder: plName,
+          playlist: plName,
+          normPrimary: normalizeSearchText(title),
+          normArtist: normalizeSearchText(metadata.artist || ''),
+          normAlbum: normalizeSearchText(metadata.album || ''),
+          normFolder: normalizeSearchText(plName)
+        });
       });
     }
 
@@ -286,15 +298,21 @@ export default function App() {
           const trackName = p.split('/').pop().replace(/\.[^/.]+$/, '');
           const meta = metadata || {};
           const folderName = p.includes('/') ? p.split('/')[0] : '';
-          if (matchIndividualLetters(searchQuery, trackName, folderName, meta.title, meta.artist, meta.album, p, hasSongKeyword ? 'song' : null)) {
-            results.push({
-              id: `search-meta-${i}`,
-              path: p,
-              name: meta.title || trackName,
-              artist: meta.artist || folderName,
-              playlist: folderName || 'Catalog'
-            });
-          }
+          const title = meta.title || trackName;
+          list.push({
+            id: `search-meta-${i}`,
+            path: p,
+            name: title,
+            title: title,
+            artist: meta.artist || folderName || '',
+            album: meta.album || '',
+            folder: folderName,
+            playlist: folderName || 'Catalog',
+            normPrimary: normalizeSearchText(title),
+            normArtist: normalizeSearchText(meta.artist || folderName || ''),
+            normAlbum: normalizeSearchText(meta.album || ''),
+            normFolder: normalizeSearchText(folderName)
+          });
         }
       });
     }
@@ -307,36 +325,82 @@ export default function App() {
           const trackName = p.split('/').pop().replace(/\.[^/.]+$/, '');
           const meta = (typeof t === 'object' ? t : null) || trackMetadata[p] || {};
           const folderName = p.includes('/') ? p.split('/')[0] : '';
-          if (matchIndividualLetters(searchQuery, trackName, folderName, meta.title, meta.artist, meta.album, p, hasSongKeyword ? 'song' : null)) {
-            results.push({
-              id: `search-saved-${i}`,
-              path: p,
-              name: meta.title || trackName,
-              artist: meta.artist || folderName,
-              playlist: folderName || 'Saved'
-            });
-          }
+          const title = meta.title || trackName;
+          list.push({
+            id: `search-saved-${i}`,
+            path: p,
+            name: title,
+            title: title,
+            artist: meta.artist || folderName || '',
+            album: meta.album || '',
+            folder: folderName,
+            playlist: folderName || 'Saved',
+            normPrimary: normalizeSearchText(title),
+            normArtist: normalizeSearchText(meta.artist || folderName || ''),
+            normAlbum: normalizeSearchText(meta.album || ''),
+            normFolder: normalizeSearchText(folderName)
+          });
         }
       });
     }
 
+    return list;
+  }, [playlists, trackMetadata, savedTracks]);
+
+  const searchResults = useMemo(() => {
+    if (!searchQuery.trim()) return [];
+    const results = [];
+    const hasSongKeyword = /\b(song|songs|track|tracks)\b/i.test(searchQuery);
+    const normQ = normalizeSearchText(searchQuery);
+
+    normalizedSearchTracks.forEach(t => {
+      const rank = rankMatch(searchQuery, t.title, {
+        artist: t.artist,
+        album: t.album,
+        folder: t.folder,
+        path: t.path,
+        normPrimary: t.normPrimary,
+        normArtist: t.normArtist,
+        keyword: hasSongKeyword ? 'song' : null
+      });
+      if (rank !== null) {
+        results.push({
+          id: t.id,
+          path: t.path,
+          name: t.title,
+          artist: t.artist,
+          playlist: t.playlist,
+          matchTier: rank.tier,
+          matchTitle: t.title,
+          matchId: t.path
+        });
+      }
+    });
+
+    results.sort((a, b) => compareSearchResults(a, b, normQ));
     return results;
-  }, [searchQuery, playlists, trackMetadata, savedTracks]);
+  }, [searchQuery, normalizedSearchTracks]);
 
   const searchArtists = useMemo(() => {
     if (!searchQuery.trim()) return [];
     const hasArtistKeyword = /\b(artist|artists|singer|band)\b/i.test(searchQuery);
+    const normQ = normalizeSearchText(searchQuery);
     const map = new Map();
 
     (savedArtists || []).forEach(a => {
       const name = typeof a === 'object' ? (a.name || a.id) : a;
-      if (name && matchIndividualLetters(searchQuery, name, hasArtistKeyword ? 'artist' : null)) {
+      if (!name) return;
+      const rank = rankMatch(searchQuery, name, { keyword: hasArtistKeyword ? 'artist' : null });
+      if (rank !== null) {
         map.set(name.toLowerCase(), {
           id: typeof a === 'object' ? (a.id || name) : name,
           name,
           track_count: typeof a === 'object' ? (a.track_count ?? 0) : 0,
           image_url: typeof a === 'object' ? (a.image_url || a.artwork) : null,
-          first_track_path: typeof a === 'object' ? a.first_track_path : null
+          first_track_path: typeof a === 'object' ? a.first_track_path : null,
+          matchTier: rank.tier,
+          matchTitle: name,
+          matchId: typeof a === 'object' ? (a.id || name) : name
         });
       }
     });
@@ -345,9 +409,18 @@ export default function App() {
       if (meta?.artist && meta.artist.trim()) {
         const art = meta.artist.trim();
         const key = art.toLowerCase();
-        if (matchIndividualLetters(searchQuery, art, hasArtistKeyword ? 'artist' : null)) {
+        const rank = rankMatch(searchQuery, art, { keyword: hasArtistKeyword ? 'artist' : null });
+        if (rank !== null) {
           if (!map.has(key)) {
-            map.set(key, { id: encodeURIComponent(art), name: art, track_count: 1, first_track_path: p });
+            map.set(key, {
+              id: encodeURIComponent(art),
+              name: art,
+              track_count: 1,
+              first_track_path: p,
+              matchTier: rank.tier,
+              matchTitle: art,
+              matchId: encodeURIComponent(art)
+            });
           } else {
             const entry = map.get(key);
             entry.track_count = (entry.track_count || 0) + 1;
@@ -361,65 +434,145 @@ export default function App() {
       if (folderName === 'Favorites' || folderName === 'Library' || playlistMetadata[folderName]) return;
       if (isArtistName(folderName)) {
         const key = folderName.toLowerCase();
-        if (matchIndividualLetters(searchQuery, folderName, hasArtistKeyword ? 'artist' : null)) {
+        const rank = rankMatch(searchQuery, folderName, { keyword: hasArtistKeyword ? 'artist' : null });
+        if (rank !== null) {
           if (!map.has(key)) {
             map.set(key, {
               id: encodeURIComponent(folderName),
               name: folderName,
               track_count: Array.isArray(paths) ? paths.length : 0,
-              first_track_path: Array.isArray(paths) ? paths[0] : null
+              first_track_path: Array.isArray(paths) ? paths[0] : null,
+              matchTier: rank.tier,
+              matchTitle: folderName,
+              matchId: encodeURIComponent(folderName)
             });
           }
         }
       }
     });
 
-    return Array.from(map.values()).slice(0, 12);
+    const list = Array.from(map.values());
+    list.sort((a, b) => compareSearchResults(a, b, normQ));
+    return list.slice(0, 12);
   }, [searchQuery, savedArtists, trackMetadata, playlists, playlistMetadata]);
 
-  const searchPlaylists = useMemo(() => {
-    if (!searchQuery.trim()) return [];
-    const hasPlaylistKeyword = /\b(playlist|playlists)\b/i.test(searchQuery);
+  const normalizedSearchPlaylists = useMemo(() => {
     const list = [];
-    const seenNames = new Set();
+    const seenIds = new Set();
 
     if (playlistMetadata && typeof playlistMetadata === 'object') {
-      Object.entries(playlistMetadata).forEach(([title, meta]) => {
-        if (!title || seenNames.has(title.toLowerCase())) return;
-        if (matchIndividualLetters(searchQuery, title, meta.description, meta.curator, meta.owner, hasPlaylistKeyword ? 'playlist' : null)) {
-          seenNames.add(title.toLowerCase());
-          const paths = playlists?.[title];
-          list.push({
-            id: meta.id || encodeURIComponent(title),
-            name: title,
-            title: title,
-            track_count: Array.isArray(paths) ? paths.length : (meta.track_count || 0),
-            first_track_path: Array.isArray(paths) && paths[0] ? (typeof paths[0] === 'string' ? paths[0] : (paths[0]?.path || paths[0]?.track_path)) : null,
-            ...meta
-          });
-        }
+      Object.entries(playlistMetadata).forEach(([key, meta]) => {
+        if (!meta) return;
+        const playlistId = meta.id || key;
+        const title = meta.title || meta.name || key;
+        if (!title || title === 'Favorites' || seenIds.has(playlistId)) return;
+        seenIds.add(playlistId);
+        const paths = playlists?.[title];
+        list.push({
+          ...meta,
+          id: playlistId,
+          name: title,
+          title: title,
+          owner: meta.owner || meta.curator || '',
+          curator: meta.curator || meta.owner || '',
+          description: meta.description || '',
+          track_count: Array.isArray(paths) ? paths.length : (meta.track_count || 0),
+          first_track_path: Array.isArray(paths) && paths[0] ? (typeof paths[0] === 'string' ? paths[0] : (paths[0]?.path || paths[0]?.track_path)) : null,
+          normPrimary: normalizeSearchText(title),
+          normDescription: normalizeSearchText(meta.description || ''),
+          normCurator: normalizeSearchText(meta.curator || meta.owner || '')
+        });
       });
     }
 
     Object.entries(playlists || {}).forEach(([name, paths]) => {
       if (name === 'Favorites') return;
-      if (seenNames.has(name.toLowerCase())) return;
       const meta = playlistMetadata[name] || {};
-      if (matchIndividualLetters(searchQuery, name, meta.description, meta.curator, meta.owner, hasPlaylistKeyword ? 'playlist' : null)) {
-        seenNames.add(name.toLowerCase());
+      const playlistId = meta.id || encodeURIComponent(name);
+      if (seenIds.has(playlistId)) return;
+      seenIds.add(playlistId);
+      list.push({
+        ...meta,
+        id: playlistId,
+        name: name,
+        title: name,
+        owner: meta.owner || meta.curator || '',
+        curator: meta.curator || meta.owner || '',
+        description: meta.description || '',
+        track_count: Array.isArray(paths) ? paths.length : 0,
+        first_track_path: Array.isArray(paths) && paths[0] ? (typeof paths[0] === 'string' ? paths[0] : (paths[0]?.path || paths[0]?.track_path)) : null,
+        normPrimary: normalizeSearchText(name),
+        normDescription: normalizeSearchText(meta.description || ''),
+        normCurator: normalizeSearchText(meta.curator || meta.owner || '')
+      });
+    });
+
+    if (Array.isArray(discoverPlaylists)) {
+      discoverPlaylists.forEach((p) => {
+        if (!p || typeof p !== 'object') return;
+        const title = p.title || p.name;
+        const playlistId = p.id || (title ? encodeURIComponent(title) : null);
+        if (!title || title === 'Favorites' || !playlistId || seenIds.has(playlistId)) return;
+        seenIds.add(playlistId);
+        const owner = p.owner || p.curator || p.owner_username || '';
+        const curator = p.curator || p.owner || p.owner_username || '';
+        const tracksArr = Array.isArray(p.tracks) ? p.tracks : [];
+        const firstTrack = tracksArr[0]
+          ? (typeof tracksArr[0] === 'string' ? tracksArr[0] : (tracksArr[0]?.path || tracksArr[0]?.track_path))
+          : (p.first_track_path || null);
         list.push({
-          id: meta.id || encodeURIComponent(name),
-          name: name,
-          title: name,
-          track_count: Array.isArray(paths) ? paths.length : 0,
-          first_track_path: Array.isArray(paths) && paths[0] ? (typeof paths[0] === 'string' ? paths[0] : (paths[0]?.path || paths[0]?.track_path)) : null,
-          ...meta
+          ...p,
+          id: playlistId,
+          name: title,
+          title: title,
+          owner: owner,
+          curator: curator,
+          description: p.description || '',
+          visibility: p.visibility || (p.is_public ? 'public' : 'private'),
+          isFolderPlaylist: Boolean(p.is_folder_playlist || p.isFolderPlaylist),
+          isOwner: p.is_owner !== undefined ? p.is_owner : (owner && username ? owner === username : false),
+          is_owner: p.is_owner !== undefined ? p.is_owner : (owner && username ? owner === username : false),
+          isSaved: Boolean(p.is_saved ?? p.isSaved),
+          is_saved: Boolean(p.is_saved ?? p.isSaved),
+          track_count: p.track_count ?? tracksArr.length ?? 0,
+          first_track_path: firstTrack,
+          normPrimary: normalizeSearchText(title),
+          normDescription: normalizeSearchText(p.description || ''),
+          normCurator: normalizeSearchText(curator)
+        });
+      });
+    }
+
+    return list;
+  }, [playlists, playlistMetadata, userPlaylists, discoverPlaylists, username]);
+
+  const searchPlaylists = useMemo(() => {
+    if (!searchQuery.trim()) return [];
+    const hasPlaylistKeyword = /\b(playlist|playlists)\b/i.test(searchQuery);
+    const normQ = normalizeSearchText(searchQuery);
+    const list = [];
+
+    normalizedSearchPlaylists.forEach(pl => {
+      const rank = rankMatch(searchQuery, pl.title, {
+        description: pl.description,
+        curator: pl.curator,
+        owner: pl.owner,
+        normPrimary: pl.normPrimary,
+        keyword: hasPlaylistKeyword ? 'playlist' : null
+      });
+      if (rank !== null) {
+        list.push({
+          ...pl,
+          matchTier: rank.tier,
+          matchTitle: pl.title,
+          matchId: pl.id
         });
       }
     });
 
+    list.sort((a, b) => compareSearchResults(a, b, normQ));
     return list.slice(0, 12);
-  }, [searchQuery, playlists, playlistMetadata]);
+  }, [searchQuery, normalizedSearchPlaylists]);
 
   useEffect(() => { queueRef.current     = queue        }, [queue])
   useEffect(() => { indexRef.current     = currentIndex }, [currentIndex])
@@ -470,35 +623,82 @@ export default function App() {
     }
   }, [role, currentPlaylist]);
 
+  const resetAccountState = useCallback(() => {
+    setToken('')
+    setUsername('')
+    setRole('')
+    setPlaylists({})
+    setFavorites([])
+    setCurrentPlaylist('')
+    setSearchQuery('')
+    setUserStats(null)
+    setActivePlaylistMeta(null)
+    setFolderClassifications({})
+    setUserPlaylists([])
+    setPlaylistMetadata({})
+    setDiscoverPlaylists([])
+    setSelectedArtistId(null)
+    setSelectedArtistName('')
+    setSelectedArtistData(null)
+    setPlaylistViewMeta({})
+    setAddToPlaylistTrack(null)
+    setSavedArtists([])
+    setSavedTracks([])
+    setTrackMetadata({})
+    setDurations({})
+    setQueue([])
+    setCurrentIndex(-1)
+    setIsLocalPlaying(false)
+    setCurrentTime(0)
+    setDuration(0)
+    setLyricsData(null)
+    setLyricsLoading(false)
+    setShowLyrics(false)
+    setToastNotification(null)
+    setView('music')
+    if (audioRef.current) {
+      audioRef.current.pause()
+      audioRef.current.src = ''
+    }
+    loadedTrackIdRef.current = null
+  }, [])
+
   const handleLogin = useCallback((tok, user, userRole) => {
+    if (accountAbortControllerRef.current) {
+      accountAbortControllerRef.current.abort()
+      accountAbortControllerRef.current = null
+    }
+    resetAccountState()
+    activeAuthTokenRef.current = tok
     localStorage.setItem('sangita_token', tok)
     localStorage.setItem('sangita_user',  user)
     localStorage.setItem('sangita_role',  userRole)
-    setToken(tok); setUsername(user); setRole(userRole)
+    setToken(tok)
+    setUsername(user)
+    setRole(userRole)
     
     if (window.location.pathname.startsWith('/admin')) {
       if (userRole === 'admin') {
-        setView('admin');
+        setView('admin')
       } else {
-        setView('music');
-        window.history.replaceState({}, '', '/');
+        setView('music')
+        window.history.replaceState({}, '', '/')
       }
     }
-  }, [])
+  }, [resetAccountState])
 
   const handleLogout = useCallback(() => {
+    if (accountAbortControllerRef.current) {
+      accountAbortControllerRef.current.abort()
+      accountAbortControllerRef.current = null
+    }
+    activeAuthTokenRef.current = ''
     localStorage.removeItem('sangita_token')
     localStorage.removeItem('sangita_user')
     localStorage.removeItem('sangita_role')
-    setToken(''); setUsername(''); setRole(''); setPlaylists({})
-    setActivePlaylistMeta(null); setFolderClassifications({}); setUserPlaylists([]); setPlaylistMetadata({})
-    setSavedArtists([]); setSavedTracks([])
-    setQueue([]); setCurrentIndex(-1); setIsLocalPlaying(false)
-    setCurrentTime(0); setDuration(0); setView('music')
-    window.history.replaceState({}, '', '/');
-    if (audioRef.current) { audioRef.current.pause(); audioRef.current.src = '' }
-    loadedTrackIdRef.current = null
-  }, [])
+    resetAccountState()
+    window.history.replaceState({}, '', '/')
+  }, [resetAccountState])
 
   const [requiresUserGesture, setRequiresUserGesture] = useState(false);
   const isApplyingRemoteStateRef = useRef(false);
@@ -762,24 +962,28 @@ export default function App() {
       setLyricsData(null)
       return
     }
-    let isMounted = true
+    const currentToken = token
+    const controller = new AbortController()
     setLyricsLoading(true)
-    fetch(`/api/lyrics/${encodeURIComponent(currentTrack.path)}?token=${encodeURIComponent(token)}`)
+    fetch(`/api/lyrics/${encodeURIComponent(currentTrack.path)}?token=${encodeURIComponent(currentToken)}`, {
+      signal: controller.signal
+    })
       .then(res => res.ok ? res.json() : { has_lyrics: false, raw: '' })
       .then(data => {
-        if (isMounted) {
+        if (activeAuthTokenRef.current === currentToken && !controller.signal.aborted) {
           setLyricsData(data)
           setLyricsLoading(false)
         }
       })
       .catch(err => {
-        console.warn('Error fetching lyrics:', err)
-        if (isMounted) {
+        if (err.name === 'AbortError') return
+        if (activeAuthTokenRef.current === currentToken) {
+          console.warn('Error fetching lyrics:', err)
           setLyricsData({ has_lyrics: false, raw: '' })
           setLyricsLoading(false)
         }
       })
-    return () => { isMounted = false }
+    return () => { controller.abort() }
   }, [currentTrack?.path, token])
 
   const getActiveQueueAndIndex = useCallback(() => {
@@ -1059,18 +1263,29 @@ export default function App() {
   }, [isLoop, isShuffle, isActiveDevice, broadcastState, getMyDeviceId])
 
   const toggleFavorite = useCallback(async (trackPath) => {
-    if (!trackPath || !token) return
+    const reqToken = token
+    if (!trackPath || !reqToken) return
+    const reqSignal = accountAbortControllerRef.current?.signal
     try {
       const res = await fetch('/api/favorites/set', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`
+          Authorization: `Bearer ${reqToken}`
         },
-        body: JSON.stringify({ track_path: trackPath, is_favorite: !favorites.includes(trackPath) })
+        body: JSON.stringify({ track_path: trackPath, is_favorite: !favorites.includes(trackPath) }),
+        signal: reqSignal
       })
+      if (activeAuthTokenRef.current !== reqToken || reqSignal?.aborted) return
+      if (res.status === 401 || res.status === 403) {
+        if (activeAuthTokenRef.current === reqToken) {
+          handleLogout()
+        }
+        return
+      }
       if (res.ok) {
         const data = await res.json()
+        if (activeAuthTokenRef.current !== reqToken || reqSignal?.aborted) return
         const updatedFavs = data.favorites || []
         setFavorites(updatedFavs)
         setPlaylists(prev => ({
@@ -1083,73 +1298,27 @@ export default function App() {
         }
       }
     } catch (err) {
+      if (err?.name === 'AbortError') return
+      if (activeAuthTokenRef.current !== reqToken || reqSignal?.aborted) return
+      if (err?.status === 401 || err?.status === 403) {
+        handleLogout()
+        return
+      }
       console.error('[Favorites] Toggle error:', err)
     }
-  }, [token, currentPlaylist, favorites])
+  }, [token, currentPlaylist, favorites, handleLogout])
 
-  useEffect(() => {
-    if (!token) return
-    setDataLoading(true)
-    setLibraryError(false)
-    fetch('/api/me', { headers: { Authorization: `Bearer ${token}` } })
-      .then(r => { if (!r.ok) { const error = new Error(r.status); error.status = r.status; throw error }; return r.json() })
-      .then(user => {
-        setUsername(user.username);
-        setRole(user.role);
-        localStorage.setItem('sangita_user', user.username);
-        localStorage.setItem('sangita_role', user.role);
-        
-        fetch('/api/track-metadata', { headers: { Authorization: `Bearer ${token}` } })
-          .then(r => r.ok ? r.json() : {})
-          .then(setTrackMetadata)
-          .catch(() => {})
-
-        // Fetch durations in parallel
-        fetch('/api/durations', { headers: { Authorization: `Bearer ${token}` } })
-          .then(r => r.ok ? r.json() : {})
-          .then(durMap => {
-            if (durMap && typeof durMap === 'object') {
-              setDurations(prev => ({ ...durMap, ...prev }));
-            }
-          })
-          .catch(err => console.warn('[Durations] Fetch error:', err));
-
-        // Fetch favorites in parallel
-        fetch('/api/favorites', { headers: { Authorization: `Bearer ${token}` } })
-          .then(r => r.ok ? r.json() : [])
-          .then(favs => {
-            if (Array.isArray(favs)) {
-              setFavorites(favs);
-            }
-          })
-          .catch(err => console.warn('[Favorites] Fetch error:', err));
-
-        return fetch('/api/playlists', { headers: { Authorization: `Bearer ${token}` } });
-      })
-      .then(r => { if (!r.ok) { const error = new Error(r.status); error.status = r.status; throw error }; return r.json() })
-      .then(data => {
-        setPlaylists(data);
-        const keys = Object.keys(data);
-        const hasSubstantivePlaylists = keys.some(k => k !== 'Favorites' || (data[k] && data[k].length > 0));
-        if (hasSubstantivePlaylists && keys.length > 0 && !currentPlaylist) {
-          const defaultPl = keys.includes('Library') ? 'Library' : keys[0];
-          setCurrentPlaylist(defaultPl);
-        }
-        fetchSourceClassifications();
-        fetchLibraryArtistsAndTracks();
-      })
-      .catch(err => { if (err.status === 401 || err.status === 403) handleLogout(); else setLibraryError(true) })
-      .finally(() => setDataLoading(false))
-  }, [token, handleLogout, libraryRetry])
-
-  const fetchSourceClassifications = useCallback(async () => {
-    if (!token) return
+  const fetchSourceClassifications = useCallback(async (reqToken = token, reqSignal = accountAbortControllerRef.current?.signal) => {
+    if (!reqToken) return
     try {
       const res = await fetch('/api/v2/catalog/sources', {
-        headers: { Authorization: `Bearer ${token}` }
+        headers: { Authorization: `Bearer ${reqToken}` },
+        signal: reqSignal
       })
+      if (activeAuthTokenRef.current !== reqToken) return
       if (res.ok) {
         const data = await res.json()
+        if (activeAuthTokenRef.current !== reqToken) return
         const sources = Array.isArray(data) ? data : (data?.sources || [])
         const classMap = {}
         sources.forEach(s => {
@@ -1161,35 +1330,268 @@ export default function App() {
         setFolderClassifications(classMap)
       }
     } catch (err) {
-      console.warn('Failed to fetch source classifications:', err)
+      if (err.name !== 'AbortError') {
+        console.warn('Failed to fetch source classifications:', err)
+      }
     }
   }, [token])
 
-  const fetchLibraryArtistsAndTracks = useCallback(async () => {
-    if (!token) return
+  const fetchLibraryArtistsAndTracks = useCallback(async (reqToken = token, reqSignal = accountAbortControllerRef.current?.signal) => {
+    if (!reqToken) return
     try {
       const [artRes, trkRes] = await Promise.allSettled([
-        fetch('/api/v2/library/artists', { headers: { Authorization: `Bearer ${token}` } }),
-        fetch('/api/v2/library/tracks', { headers: { Authorization: `Bearer ${token}` } })
+        fetch('/api/v2/library/artists', { headers: { Authorization: `Bearer ${reqToken}` }, signal: reqSignal }),
+        fetch('/api/v2/library/tracks', { headers: { Authorization: `Bearer ${reqToken}` }, signal: reqSignal })
       ])
+      if (activeAuthTokenRef.current !== reqToken) return
       if (artRes.status === 'fulfilled' && artRes.value.ok) {
         const data = await artRes.value.json()
-        const list = Array.isArray(data) ? data : (data?.artists || [])
-        setSavedArtists(list)
+        if (activeAuthTokenRef.current === reqToken) {
+          const list = Array.isArray(data) ? data : (data?.artists || [])
+          setSavedArtists(list)
+        }
       }
       if (trkRes.status === 'fulfilled' && trkRes.value.ok) {
         const data = await trkRes.value.json()
-        const list = Array.isArray(data) ? data : (data?.tracks || [])
-        // The API returns track_path; the player and library controls use path.
-        setSavedTracks(list.map(track => typeof track === 'string' ? track : {
-          ...track,
-          path: track.path || track.track_path
-        }))
+        if (activeAuthTokenRef.current === reqToken) {
+          const list = Array.isArray(data) ? data : (data?.tracks || [])
+          // The API returns track_path; the player and library controls use path.
+          setSavedTracks(list.map(track => typeof track === 'string' ? track : {
+            ...track,
+            path: track.path || track.track_path
+          }))
+        }
       }
     } catch (err) {
-      console.warn('[Library] Failed to fetch saved artists or tracks:', err)
+      if (err.name !== 'AbortError') {
+        console.warn('[Library] Failed to fetch saved artists or tracks:', err)
+      }
     }
   }, [token])
+
+  const fetchPlaylists = useCallback((reqToken = token, reqSignal = accountAbortControllerRef.current?.signal) => {
+    if (!reqToken) return
+    fetch('/api/playlists', { headers: { Authorization: `Bearer ${reqToken}` }, signal: reqSignal })
+      .then(r => r.ok ? r.json() : {})
+      .then(data => {
+        if (activeAuthTokenRef.current !== reqToken) return
+        setPlaylists(data);
+      })
+      .catch(err => {
+        if (err.name !== 'AbortError') console.error(err)
+      })
+
+    fetch('/api/user-playlists', { headers: { Authorization: `Bearer ${reqToken}` }, signal: reqSignal })
+      .then(r => r.ok ? r.json() : {})
+      .then(data => {
+        if (activeAuthTokenRef.current !== reqToken) return
+        const list = Array.isArray(data) ? data : (data?.playlists || [])
+        setUserPlaylists(list)
+      })
+      .catch(() => {})
+
+    fetch('/api/v2/playlists', { headers: { Authorization: `Bearer ${reqToken}` }, signal: reqSignal })
+      .then(r => r.ok ? r.json() : {})
+      .then(data => {
+        if (activeAuthTokenRef.current !== reqToken || reqSignal?.aborted) return
+        const list = Array.isArray(data) ? data : (data?.playlists || [])
+        const metaMap = {}
+        const savedMap = {}
+        const activeTitles = new Set()
+        list.forEach(p => {
+          const title = p.title || p.name
+          const id = p.id || title
+          if (title) {
+            const owner = p.owner || p.curator || p.owner_username
+            const isOwner = p.is_owner !== undefined ? p.is_owner : (owner ? owner === username : true)
+            const isSaved = Boolean(p.is_saved)
+            const metaItem = {
+              id: p.id || id,
+              title: title,
+              owner: owner,
+              curator: p.curator || p.owner,
+              visibility: p.visibility || (p.is_public ? 'public' : 'private'),
+              description: p.description || '',
+              unavailableCount: p.unavailable_count || 0,
+              isFolderPlaylist: Boolean(p.is_folder_playlist),
+              isOwner: isOwner,
+              is_owner: isOwner,
+              isSaved: isSaved,
+              is_saved: isSaved
+            }
+            if (p.id) {
+              metaMap[p.id] = metaItem
+            }
+            if (!metaMap[title] || (!metaMap[title].isOwner && !metaMap[title].isSaved && (isOwner || isSaved))) {
+              metaMap[title] = metaItem
+            }
+            if (isSaved || isOwner) {
+              activeTitles.add(title)
+            }
+            if (isSaved) {
+              savedMap[title] = Array.isArray(p.tracks) ? p.tracks : []
+            }
+          }
+        })
+        if (activeAuthTokenRef.current !== reqToken || reqSignal?.aborted) return
+        setPlaylistMetadata(metaMap)
+        setPlaylists(prev => {
+          if (activeAuthTokenRef.current !== reqToken) return prev
+          const next = { ...prev }
+          let changed = false
+          for (const [t, trks] of Object.entries(savedMap)) {
+            if (!next[t]) {
+              next[t] = trks
+              changed = true
+            }
+          }
+          list.forEach(p => {
+            const title = p.title || p.name
+            if (title && !p.is_saved && !p.is_owner && !activeTitles.has(title) && !userPlaylistsRef.current.includes(title) && next[title]) {
+              delete next[title]
+              changed = true
+            }
+          })
+          return changed ? next : prev
+        })
+      })
+      .catch(() => {})
+
+    fetch('/api/v2/playlists?discover=true', { headers: { Authorization: `Bearer ${reqToken}` }, signal: reqSignal })
+      .then(r => r.ok ? r.json() : {})
+      .then(data => {
+        if (activeAuthTokenRef.current !== reqToken || reqSignal?.aborted) return
+        const list = Array.isArray(data) ? data : (Array.isArray(data?.playlists) ? data.playlists : [])
+        setDiscoverPlaylists(list)
+      })
+      .catch(() => {})
+  }, [token, username])
+
+  useEffect(() => {
+    if (!token) return
+    const currentToken = token
+    if (accountAbortControllerRef.current) {
+      accountAbortControllerRef.current.abort()
+    }
+    const controller = new AbortController()
+    accountAbortControllerRef.current = controller
+    const signal = controller.signal
+
+    setDataLoading(true)
+    setLibraryError(false)
+
+    // Fetch user profile
+    fetch('/api/me', { headers: { Authorization: `Bearer ${currentToken}` }, signal })
+      .then(r => {
+        if (!r.ok) {
+          const error = new Error(String(r.status));
+          error.status = r.status;
+          throw error;
+        }
+        return r.json()
+      })
+      .then(user => {
+        if (activeAuthTokenRef.current !== currentToken || signal.aborted) return;
+        setUsername(user.username);
+        setRole(user.role);
+        localStorage.setItem('sangita_user', user.username);
+        localStorage.setItem('sangita_role', user.role);
+        
+        fetch('/api/track-metadata', { headers: { Authorization: `Bearer ${currentToken}` }, signal })
+          .then(r => r.ok ? r.json() : {})
+          .then(meta => {
+            if (activeAuthTokenRef.current !== currentToken || signal.aborted) return;
+            setTrackMetadata(meta);
+          })
+          .catch(() => {})
+
+        // Fetch durations in parallel
+        fetch('/api/durations', { headers: { Authorization: `Bearer ${currentToken}` }, signal })
+          .then(r => r.ok ? r.json() : {})
+          .then(durMap => {
+            if (activeAuthTokenRef.current !== currentToken || signal.aborted) return;
+            if (durMap && typeof durMap === 'object') {
+              setDurations(prev => ({ ...durMap, ...prev }));
+            }
+          })
+          .catch(err => {
+            if (err.name !== 'AbortError') console.warn('[Durations] Fetch error:', err);
+          });
+      })
+      .catch(err => {
+        if (err.name === 'AbortError') return;
+        if (activeAuthTokenRef.current !== currentToken || signal.aborted) return;
+        if (err.status === 401 || err.status === 403) {
+          handleLogout();
+        } else {
+          setLibraryError(true);
+        }
+      });
+
+    // Fetch favorites in parallel
+    fetch('/api/favorites', { headers: { Authorization: `Bearer ${currentToken}` }, signal })
+      .then(r => {
+        if (!r.ok) {
+          const error = new Error(String(r.status));
+          error.status = r.status;
+          throw error;
+        }
+        return r.json();
+      })
+      .then(favs => {
+        if (activeAuthTokenRef.current !== currentToken || signal.aborted) return;
+        if (Array.isArray(favs)) {
+          setFavorites(favs);
+        }
+      })
+      .catch(err => {
+        if (err.name === 'AbortError') return;
+        if (activeAuthTokenRef.current !== currentToken || signal.aborted) return;
+        if (err.status === 401 || err.status === 403) {
+          handleLogout();
+        } else {
+          console.warn('[Favorites] Fetch error:', err);
+        }
+      });
+
+    // Fetch initial playlists in parallel
+    fetch('/api/playlists', { headers: { Authorization: `Bearer ${currentToken}` }, signal })
+      .then(r => {
+        if (!r.ok) {
+          const error = new Error(String(r.status));
+          error.status = r.status;
+          throw error;
+        }
+        return r.json()
+      })
+      .then(data => {
+        if (!data || activeAuthTokenRef.current !== currentToken || signal.aborted) return;
+        setPlaylists(data);
+        const keys = Object.keys(data);
+        const hasSubstantivePlaylists = keys.some(k => k !== 'Favorites' || (data[k] && data[k].length > 0));
+        if (hasSubstantivePlaylists && keys.length > 0 && !currentPlaylist) {
+          const defaultPl = keys.includes('Library') ? 'Library' : keys[0];
+          setCurrentPlaylist(defaultPl);
+        }
+        fetchSourceClassifications(currentToken, signal);
+        fetchLibraryArtistsAndTracks(currentToken, signal);
+        fetchPlaylists(currentToken, signal);
+      })
+      .catch(err => {
+        if (err.name === 'AbortError') return;
+        if (activeAuthTokenRef.current !== currentToken || signal.aborted) return;
+        if (err.status === 401 || err.status === 403) {
+          handleLogout();
+        } else {
+          setLibraryError(true);
+        }
+      })
+      .finally(() => {
+        if (activeAuthTokenRef.current === currentToken) {
+          setDataLoading(false);
+        }
+      })
+  }, [token, handleLogout, libraryRetry, fetchSourceClassifications, fetchLibraryArtistsAndTracks])
 
   const handleToggleSaveArtist = useCallback(async (artistOrId, nextSavedOpt, artistDataOpt) => {
     if (!artistOrId) return
@@ -1277,104 +1679,35 @@ export default function App() {
     }
   }, [token, savedTracks, fetchLibraryArtistsAndTracks])
 
-  const fetchPlaylists = useCallback(() => {
-    if (!token) return
-    fetch('/api/playlists', { headers: { Authorization: `Bearer ${token}` } })
-      .then(r => r.ok ? r.json() : {})
-      .then(data => {
-        setPlaylists(data);
-      })
-      .catch(console.error)
-
-    fetch('/api/user-playlists', { headers: { Authorization: `Bearer ${token}` } })
-      .then(r => r.ok ? r.json() : {})
-      .then(data => {
-        const list = Array.isArray(data) ? data : (data?.playlists || [])
-        setUserPlaylists(list)
-      })
-      .catch(() => {})
-
-    fetch('/api/v2/playlists', { headers: { Authorization: `Bearer ${token}` } })
-      .then(r => r.ok ? r.json() : {})
-      .then(data => {
-        const list = Array.isArray(data) ? data : (data?.playlists || [])
-        const metaMap = {}
-        const savedMap = {}
-        list.forEach(p => {
-          const title = p.title || p.name
-          if (title) {
-            const isOwner = p.is_owner !== undefined ? p.is_owner : (p.owner ? p.owner === username : true)
-            const isSaved = Boolean(p.is_saved)
-            metaMap[title] = {
-              id: p.id,
-              title: title,
-              owner: p.owner,
-              visibility: p.visibility || (p.is_public ? 'public' : 'private'),
-              description: p.description || '',
-              unavailableCount: p.unavailable_count || 0,
-              isFolderPlaylist: Boolean(p.is_folder_playlist),
-              isOwner: isOwner,
-              is_owner: isOwner,
-              isSaved: isSaved,
-              is_saved: isSaved
-            }
-            if (isSaved) {
-              savedMap[title] = Array.isArray(p.tracks) ? p.tracks : []
-            }
-          }
-        })
-        setPlaylistMetadata(metaMap)
-        setPlaylists(prev => {
-          const next = { ...prev }
-          let changed = false
-          for (const [t, trks] of Object.entries(savedMap)) {
-            if (!next[t]) {
-              next[t] = trks
-              changed = true
-            }
-          }
-          list.forEach(p => {
-            const title = p.title || p.name
-            if (title && !p.is_saved && !p.is_owner && !userPlaylists.includes(title) && next[title]) {
-              delete next[title]
-              changed = true
-            }
-          })
-          return changed ? next : prev
-        })
-      })
-      .catch(() => {})
-  }, [token, username])
-
-  useEffect(() => {
-    if (token) {
-      fetchSourceClassifications();
-      fetchPlaylists();
-      fetchLibraryArtistsAndTracks();
-    }
-  }, [token, fetchSourceClassifications, fetchPlaylists, fetchLibraryArtistsAndTracks])
-
-  const fetchUserStats = useCallback(async () => {
-    if (!token) return
+  const fetchUserStats = useCallback(async (reqToken = token, reqSignal = accountAbortControllerRef.current?.signal) => {
+    if (!reqToken) return
     setStatsLoading(true)
     try {
       const res = await fetch('/api/user/stats', {
-        headers: { 'Authorization': `Bearer ${token}` }
+        headers: { 'Authorization': `Bearer ${reqToken}` },
+        signal: reqSignal
       })
+      if (activeAuthTokenRef.current !== reqToken) return
       if (res.ok) {
         const data = await res.json()
-        setUserStats(data)
+        if (activeAuthTokenRef.current === reqToken) {
+          setUserStats(data)
+        }
       }
     } catch (err) {
-      console.error('Failed to fetch user stats:', err)
+      if (err.name !== 'AbortError') {
+        console.error('Failed to fetch user stats:', err)
+      }
     } finally {
-      setStatsLoading(false)
+      if (activeAuthTokenRef.current === reqToken) {
+        setStatsLoading(false)
+      }
     }
   }, [token])
 
   useEffect(() => {
     if (token) {
-      fetchUserStats()
+      fetchUserStats(token)
     }
   }, [token, fetchUserStats, view])
 
@@ -2044,58 +2377,80 @@ export default function App() {
       return;
     }
 
-    const playlistId = plMeta?.id || playlistMetadata[name]?.id;
+    const currentRequestToken = token;
+    const signal = accountAbortControllerRef.current?.signal;
+    const playlistId = plMeta?.id || (playlistMetadata[plMeta?.id]?.id) || playlistMetadata[name]?.id;
 
     if (playlistId) {
       try {
-        const res = await fetch(`/api/v2/playlists/${playlistId}`, {
-          headers: token ? { Authorization: `Bearer ${token}` } : {}
+        const res = await fetch(`/api/v2/playlists/${encodeURIComponent(playlistId)}`, {
+          headers: currentRequestToken ? { Authorization: `Bearer ${currentRequestToken}` } : {},
+          signal
         });
-        if (res.ok) {
-          const data = await res.json();
-          const formattedTracks = Array.isArray(data.tracks) ? data.tracks.map((t, idx) => {
-            if (typeof t === 'string') {
-              return {
-                id: `${data.title}-${idx}`,
-                path: t,
-                name: t.split('/').pop().replace(/\.[^/.]+$/, ''),
-                playlist: data.title,
-                artist: trackMetadata[t]?.artist || data.title
-              };
-            }
-            const path = t.track_path || t.path || '';
-            const tName = t.title || t.name || (path ? path.split('/').pop().replace(/\.[^/.]+$/, '') : (t.is_available === false ? 'Unavailable track' : 'Unknown track'));
-            return {
-              id: t.id || `${data.title}-${idx}`,
-              path: path,
-              name: tName,
-              artist: t.artist || trackMetadata[path]?.artist || data.title,
-              playlist: data.title,
-              duration: t.duration,
-              is_unavailable: Boolean(t.is_unavailable || t.unavailable || (t.is_available === false)),
-              position: t.position
-            };
-          }) : [];
-
-          const activeMeta = {
-            ...data,
-            unavailableCount: data.unavailable_count || 0,
-            tracks: formattedTracks,
-            isFolderPlaylist: Boolean(data.is_folder_playlist)
-          };
-          setActivePlaylistMeta(activeMeta);
-          setCurrentPlaylist(data.title || name);
-          setView('music');
-          setSearchQuery('');
-          setShowLyrics(false);
-          setMobileMenuOpen(false);
-          if (typeof window !== 'undefined') window.history.pushState({ view: 'music', playlist: data.title || name }, '', '/');
-          return;
+        if (activeAuthTokenRef.current !== currentRequestToken || signal?.aborted) return;
+        if (!res.ok) {
+          const err = new Error(String(res.status));
+          err.status = res.status;
+          throw err;
         }
+        const data = await res.json();
+        if (activeAuthTokenRef.current !== currentRequestToken || signal?.aborted) return;
+        const resolvedTitle = data.title || data.name || name;
+        const resolvedOwner = data.owner || data.curator || data.owner_username || plMeta?.owner || plMeta?.curator;
+        const formattedTracks = Array.isArray(data.tracks) ? data.tracks.map((t, idx) => {
+          if (typeof t === 'string') {
+            return {
+              id: `${resolvedTitle}-${idx}`,
+              path: t,
+              name: t.split('/').pop().replace(/\.[^/.]+$/, ''),
+              playlist: resolvedTitle,
+              artist: trackMetadata[t]?.artist || resolvedTitle
+            };
+          }
+          const path = t.track_path || t.path || '';
+          const tName = t.title || t.name || (path ? path.split('/').pop().replace(/\.[^/.]+$/, '') : (t.is_available === false ? 'Unavailable track' : 'Unknown track'));
+          return {
+            id: t.id || `${resolvedTitle}-${idx}`,
+            path: path,
+            name: tName,
+            artist: t.artist || trackMetadata[path]?.artist || resolvedTitle,
+            playlist: resolvedTitle,
+            duration: t.duration,
+            is_unavailable: Boolean(t.is_unavailable || t.unavailable || (t.is_available === false)),
+            position: t.position
+          };
+        }) : [];
+
+        const activeMeta = {
+          ...data,
+          id: data.id || playlistId,
+          title: resolvedTitle,
+          owner: resolvedOwner,
+          unavailableCount: data.unavailable_count || 0,
+          tracks: formattedTracks,
+          isFolderPlaylist: Boolean(data.is_folder_playlist)
+        };
+        setActivePlaylistMeta(activeMeta);
+        setCurrentPlaylist(resolvedTitle);
+        setView('music');
+        setSearchQuery('');
+        setShowLyrics(false);
+        setMobileMenuOpen(false);
+        if (typeof window !== 'undefined') window.history.pushState({ view: 'music', playlist: resolvedTitle, playlistId: activeMeta.id }, '', '/');
+        return;
       } catch (err) {
-        console.warn('Failed to load playlist by id:', err);
+        if (err.name === 'AbortError') return;
+        if (activeAuthTokenRef.current !== currentRequestToken || signal?.aborted) return;
+        if (err.status === 401 || err.status === 403) {
+          handleLogout();
+        } else {
+          console.warn('Failed to load playlist by id:', err);
+        }
+        return;
       }
     }
+
+    if (activeAuthTokenRef.current !== currentRequestToken || signal?.aborted) return;
 
     if (plMeta) {
       setActivePlaylistMeta({
@@ -2117,7 +2472,7 @@ export default function App() {
     setShowLyrics(false);
     setMobileMenuOpen(false);
     if (typeof window !== 'undefined') window.history.pushState({ view: 'music', playlist: name }, '', '/');
-  }, [token, playlistMetadata, trackMetadata]);
+  }, [token, playlistMetadata, trackMetadata, handleLogout]);
 
   const handleEditPlaylist = useCallback(async ({ id, name, description, visibility }) => {
     const plId = id || activePlaylistMeta?.id;
@@ -2196,7 +2551,54 @@ export default function App() {
 
   const handleSaveEntirePlaylist = useCallback(async (sourcePlaylist) => {
     if (!sourcePlaylist) return;
-    const rawName = (sourcePlaylist.name || sourcePlaylist.title || 'Saved Playlist').trim();
+    const reqToken = token;
+    const reqSignal = accountAbortControllerRef.current?.signal;
+    const sourceId = sourcePlaylist.id || sourcePlaylist.playlistId || null;
+    let rawName = (sourcePlaylist.title || sourcePlaylist.name || sourcePlaylist.playlistName || '').trim();
+    let rawTracks = sourcePlaylist.tracks;
+
+    const isStale = () => activeAuthTokenRef.current !== reqToken || reqSignal?.aborted;
+
+    // If empty and ID is present, fetch /api/v2/playlists/<id> before copying
+    if (!rawName && sourceId) {
+      try {
+        const detailRes = await fetch(`/api/v2/playlists/${encodeURIComponent(sourceId)}`, {
+          headers: reqToken ? { Authorization: `Bearer ${reqToken}` } : {},
+          signal: reqSignal
+        });
+        if (isStale()) return;
+        if (detailRes.status === 401 || detailRes.status === 403) {
+          if (activeAuthTokenRef.current === reqToken && !reqSignal?.aborted) {
+            handleLogout();
+          }
+          return;
+        }
+        if (detailRes.ok) {
+          const detailData = await detailRes.json();
+          if (isStale()) return;
+          rawName = (detailData?.title || detailData?.name || '').trim();
+          if (!rawTracks && Array.isArray(detailData?.tracks)) {
+            rawTracks = detailData.tracks;
+          }
+        }
+      } catch (err) {
+        if (err?.name === 'AbortError' || isStale()) return;
+        if (err?.status === 401 || err?.status === 403) {
+          handleLogout();
+          return;
+        }
+        console.warn('Failed to fetch source playlist detail:', err);
+      }
+    }
+
+    if (isStale()) return;
+
+    // If still no name can be recovered, explain failure before creating a generically named copy
+    if (!rawName) {
+      setToastNotification('Could not determine playlist name to save copy');
+      return;
+    }
+
     const description = sourcePlaylist.description || '';
 
     // If the user already has a playlist with that exact name, append a suffix or handle gracefully
@@ -2211,47 +2613,81 @@ export default function App() {
 
     let newPlaylistId = null;
     let savedSuccessfully = false;
+    let persistedTitle = targetName;
 
-    // 1. Can use POST /api/v2/playlists/<playlist_id>/clone if sourcePlaylist.id exists
-    if (sourcePlaylist.id) {
+    // 1. Can use POST /api/v2/playlists/<playlist_id>/clone if sourceId exists
+    if (sourceId) {
       try {
-        const cloneRes = await fetch(`/api/v2/playlists/${encodeURIComponent(sourcePlaylist.id)}/clone`, {
+        const cloneRes = await fetch(`/api/v2/playlists/${encodeURIComponent(sourceId)}/clone`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {})
+            ...(reqToken ? { Authorization: `Bearer ${reqToken}` } : {})
           },
           body: JSON.stringify({
             title: targetName,
             description: description
-          })
+          }),
+          signal: reqSignal
         });
+        if (isStale()) return;
+        if (cloneRes.status === 401 || cloneRes.status === 403) {
+          if (activeAuthTokenRef.current === reqToken && !reqSignal?.aborted) {
+            handleLogout();
+          }
+          return;
+        }
         if (cloneRes.ok) {
           const cloneData = await cloneRes.json();
+          if (isStale()) return;
           newPlaylistId = cloneData?.id || null;
+          persistedTitle = cloneData?.title || targetName;
           savedSuccessfully = true;
         }
       } catch (err) {
+        if (err?.name === 'AbortError' || isStale()) return;
+        if (err?.status === 401 || err?.status === 403) {
+          handleLogout();
+          return;
+        }
         console.warn('Playlist clone error:', err);
       }
     }
 
+    if (isStale()) return;
+
     // 2. OR POST /api/v2/playlists with { title, description, tracks }
     if (!savedSuccessfully) {
-      let rawTracks = sourcePlaylist.tracks;
-      if ((!rawTracks || rawTracks.length === 0) && sourcePlaylist.id) {
+      if ((!rawTracks || rawTracks.length === 0) && sourceId) {
         try {
-          const detailRes = await fetch(`/api/v2/playlists/${encodeURIComponent(sourcePlaylist.id)}`, {
-            headers: token ? { Authorization: `Bearer ${token}` } : {}
+          const detailRes = await fetch(`/api/v2/playlists/${encodeURIComponent(sourceId)}`, {
+            headers: reqToken ? { Authorization: `Bearer ${reqToken}` } : {},
+            signal: reqSignal
           });
+          if (isStale()) return;
+          if (detailRes.status === 401 || detailRes.status === 403) {
+            if (activeAuthTokenRef.current === reqToken && !reqSignal?.aborted) {
+              handleLogout();
+            }
+            return;
+          }
           if (detailRes.ok) {
             const detailData = await detailRes.json();
+            if (isStale()) return;
             if (Array.isArray(detailData.tracks)) {
               rawTracks = detailData.tracks;
             }
           }
-        } catch {}
+        } catch (err) {
+          if (err?.name === 'AbortError' || isStale()) return;
+          if (err?.status === 401 || err?.status === 403) {
+            handleLogout();
+            return;
+          }
+        }
       }
+
+      if (isStale()) return;
 
       const trackPaths = Array.isArray(rawTracks)
         ? rawTracks.map(t => (typeof t === 'string' ? t : (t?.track_path || t?.path || ''))).filter(Boolean)
@@ -2262,23 +2698,40 @@ export default function App() {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {})
+            ...(reqToken ? { Authorization: `Bearer ${reqToken}` } : {})
           },
           body: JSON.stringify({
             title: targetName,
             description: description,
             visibility: 'private',
             tracks: trackPaths
-          })
+          }),
+          signal: reqSignal
         });
+        if (isStale()) return;
+        if (v2Res.status === 401 || v2Res.status === 403) {
+          if (activeAuthTokenRef.current === reqToken && !reqSignal?.aborted) {
+            handleLogout();
+          }
+          return;
+        }
         if (v2Res.ok) {
           const v2Data = await v2Res.json();
+          if (isStale()) return;
           newPlaylistId = v2Data?.id || null;
+          persistedTitle = v2Data?.title || targetName;
           savedSuccessfully = true;
         }
       } catch (err) {
+        if (err?.name === 'AbortError' || isStale()) return;
+        if (err?.status === 401 || err?.status === 403) {
+          handleLogout();
+          return;
+        }
         console.warn('POST /api/v2/playlists error:', err);
       }
+
+      if (isStale()) return;
 
       if (!savedSuccessfully) {
         // Fallback to legacy batch endpoint
@@ -2287,87 +2740,149 @@ export default function App() {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              ...(token ? { Authorization: `Bearer ${token}` } : {})
+              ...(reqToken ? { Authorization: `Bearer ${reqToken}` } : {})
             },
             body: JSON.stringify({
               name: targetName,
               tracks: trackPaths,
               description: description
-            })
+            }),
+            signal: reqSignal
           });
+          if (isStale()) return;
+          if (batchRes.status === 401 || batchRes.status === 403) {
+            if (activeAuthTokenRef.current === reqToken && !reqSignal?.aborted) {
+              handleLogout();
+            }
+            return;
+          }
           if (batchRes.ok) {
             const bData = await batchRes.json();
+            if (isStale()) return;
             newPlaylistId = bData?.id || null;
+            persistedTitle = bData?.title || bData?.name || targetName;
             savedSuccessfully = true;
           }
         } catch (err) {
+          if (err?.name === 'AbortError' || isStale()) return;
+          if (err?.status === 401 || err?.status === 403) {
+            handleLogout();
+            return;
+          }
           console.warn('Batch playlist creation error:', err);
         }
       }
     }
 
+    if (isStale()) return;
+
     if (savedSuccessfully) {
-      fetchPlaylists();
-      setToastNotification(`Added "${targetName}" to your playlists`);
+      fetchPlaylists(reqToken, reqSignal);
+      setToastNotification(`Added "${persistedTitle}" to your playlists`);
       if (view !== 'discover' && newPlaylistId) {
-        handleSidebarSelect(targetName, { id: newPlaylistId });
+        handleSidebarSelect(persistedTitle, { id: newPlaylistId });
       }
     }
-  }, [playlists, token, fetchPlaylists, view, handleSidebarSelect]);
+  }, [playlists, token, fetchPlaylists, view, handleSidebarSelect, handleLogout]);
 
   const handleToggleSavePlaylist = useCallback(async (targetPlaylistOrIsSaved, maybeNextSaved) => {
+    const reqToken = token;
+    const reqSignal = accountAbortControllerRef.current?.signal;
+    const isStale = () => activeAuthTokenRef.current !== reqToken || reqSignal?.aborted;
+
     let plName = currentPlaylist;
     let plId = activePlaylistMeta?.id || playlistMetadata[plName]?.id;
+    let displayTitle = activePlaylistMeta?.title || (plId && playlistMetadata[plId]?.title) || playlistMetadata[plName]?.title || plName;
     let nextSaved;
     let needFetch = true;
 
     if (targetPlaylistOrIsSaved && typeof targetPlaylistOrIsSaved === 'object') {
       const pl = targetPlaylistOrIsSaved;
       plName = pl.name || pl.title;
+      displayTitle = pl.title || pl.name || displayTitle;
       plId = pl.id || playlistMetadata[plName]?.id;
+      const metaForPl = plId ? playlistMetadata[plId] : playlistMetadata[plName];
       nextSaved = maybeNextSaved !== undefined
         ? maybeNextSaved
-        : !(pl.is_saved || playlistMetadata[plName]?.is_saved);
+        : !(pl.is_saved || metaForPl?.is_saved);
       // DiscoverView already performed the server save call
       needFetch = false;
     } else {
+      const metaForPl = plId ? playlistMetadata[plId] : playlistMetadata[plName];
       const currentlySaved = activePlaylistMeta?.is_saved !== undefined
         ? Boolean(activePlaylistMeta.is_saved)
-        : Boolean(playlistMetadata[plName]?.is_saved);
+        : Boolean(metaForPl?.is_saved);
       nextSaved = targetPlaylistOrIsSaved !== undefined ? targetPlaylistOrIsSaved : !currentlySaved;
     }
 
     if (!plId && !plName) return;
 
     try {
-      if (needFetch && plId) {
+      if (needFetch) {
+        if (!plId) {
+          console.warn('Cannot save playlist without stable id');
+          return;
+        }
         const method = nextSaved ? 'POST' : 'DELETE';
-        await fetch(`/api/v2/playlists/${encodeURIComponent(plId)}/save`, {
+        const res = await fetch(`/api/v2/playlists/${encodeURIComponent(plId)}/save`, {
           method,
-          headers: token ? { Authorization: `Bearer ${token}` } : {}
+          headers: reqToken ? { Authorization: `Bearer ${reqToken}` } : {},
+          signal: reqSignal
         });
+        if (isStale()) return;
+        if (res.status === 401 || res.status === 403) {
+          if (activeAuthTokenRef.current === reqToken && !reqSignal?.aborted) {
+            handleLogout();
+          }
+          return;
+        }
+        if (!res.ok) {
+          console.warn('Server failed to toggle save playlist:', res.status);
+          return;
+        }
       }
+      if (isStale()) return;
       setPlaylistMetadata(prev => {
+        if (isStale()) return prev;
         const next = { ...prev };
-        if (plName) {
+        if (plId) {
+          next[plId] = {
+            ...(next[plId] || {}),
+            id: plId,
+            title: displayTitle || next[plId]?.title || plName,
+            is_saved: nextSaved,
+            isSaved: nextSaved
+          };
+        }
+        if (plName && (!plId || !next[plName] || !next[plName].id || next[plName].id === plId)) {
           next[plName] = {
             ...(next[plName] || {}),
             id: plId || next[plName]?.id,
+            title: displayTitle || next[plName]?.title || plName,
             is_saved: nextSaved,
             isSaved: nextSaved
           };
         }
         return next;
       });
-      if (plName === currentPlaylist) {
+      const matchesActive = (activePlaylistMeta?.id && plId)
+        ? activePlaylistMeta.id === plId
+        : plName === currentPlaylist;
+      if (matchesActive) {
         setActivePlaylistMeta(prev => prev ? { ...prev, is_saved: nextSaved, isSaved: nextSaved } : null);
       }
-      fetchPlaylists();
-      setToastNotification(nextSaved ? 'Saved playlist to your library' : 'Removed playlist from your library');
+      fetchPlaylists(reqToken, reqSignal);
+      const resolvedName = displayTitle || plName || 'playlist';
+      setToastNotification(nextSaved ? `Saved "${resolvedName}" to your library` : `Removed "${resolvedName}" from your library`);
     } catch (err) {
+      if (err?.name === 'AbortError' || isStale()) return;
+      if (err?.status === 401 || err?.status === 403) {
+        handleLogout();
+        return;
+      }
       console.warn('Error toggling playlist save:', err);
     }
-  }, [currentPlaylist, activePlaylistMeta, playlistMetadata, token, fetchPlaylists]);
+  }, [currentPlaylist, activePlaylistMeta, playlistMetadata, token, fetchPlaylists, handleLogout]);
 
   const handleDiscover = useCallback(() => {
     setView('discover');
@@ -2546,6 +3061,7 @@ export default function App() {
         {mobileMenuOpen && <div className="mobile-overlay" onClick={handleCloseMobileMenu} />}
         <Sidebar
           playlists={playlists} currentPlaylist={currentPlaylist}
+          activePlaylistMeta={activePlaylistMeta}
           onSelect={handleSidebarSelect}
           isOpen={mobileMenuOpen}
           sidebarCollapsed={sidebarCollapsed}
@@ -2680,6 +3196,7 @@ export default function App() {
                 onAddToPlaylist={(t) => setAddToPlaylistTrack(t)}
                 onDownloadTrack={downloadTrack}
                 onToast={(msg) => setToastNotification(msg)}
+                onLogout={handleLogout}
               />
             ) : view === 'artist' ? (
               <ArtistDetailView
@@ -2927,10 +3444,20 @@ export default function App() {
                   visibility={activePlaylistMeta?.visibility || playlistViewMeta?.visibility}
                   description={activePlaylistMeta?.description || playlistViewMeta?.description}
                   unavailableCount={activePlaylistMeta?.unavailableCount ?? activePlaylistMeta?.unavailable_count ?? (playlistViewMeta?.unavailable_count || 0)}
-                  isOwner={activePlaylistMeta?.owner ? activePlaylistMeta.owner === username : true}
+                  isOwner={activePlaylistMeta?.is_owner !== undefined ? activePlaylistMeta.is_owner : (activePlaylistMeta?.owner ? activePlaylistMeta.owner === username : true)}
                   playlistId={activePlaylistMeta?.id}
-                  isSaved={Boolean(activePlaylistMeta?.is_saved || playlistMetadata[currentPlaylist]?.is_saved || playlistMetadata[currentPlaylist]?.isSaved)}
-                  is_saved={Boolean(activePlaylistMeta?.is_saved || playlistMetadata[currentPlaylist]?.is_saved || playlistMetadata[currentPlaylist]?.isSaved)}
+                  isSaved={Boolean(
+                    activePlaylistMeta?.is_saved ||
+                    (activePlaylistMeta?.id
+                      ? (playlistMetadata[activePlaylistMeta.id]?.is_saved || playlistMetadata[activePlaylistMeta.id]?.isSaved)
+                      : (playlistMetadata[currentPlaylist]?.is_saved || playlistMetadata[currentPlaylist]?.isSaved))
+                  )}
+                  is_saved={Boolean(
+                    activePlaylistMeta?.is_saved ||
+                    (activePlaylistMeta?.id
+                      ? (playlistMetadata[activePlaylistMeta.id]?.is_saved || playlistMetadata[activePlaylistMeta.id]?.isSaved)
+                      : (playlistMetadata[currentPlaylist]?.is_saved || playlistMetadata[currentPlaylist]?.isSaved))
+                  )}
                   onToggleSave={handleToggleSavePlaylist}
                   onEditPlaylist={handleEditPlaylist}
                   onDeletePlaylist={handleDeletePlaylist}

@@ -1,0 +1,188 @@
+{
+  "catalog": [
+    {
+      "id": "t-exact",
+      "path": "Main/exact.mp3",
+      "title": "Karma",
+      "artist": "Artist One",
+      "album": "Album One"
+    },
+    {
+      "id": "t-prefix",
+      "path": "Main/prefix.mp3",
+      "title": "Karma Police",
+      "artist": "Radiohead",
+      "album": "OK Computer"
+    },
+    {
+      "id": "t-tokens",
+      "path": "Main/tokens.mp3",
+      "title": "OK Karma Computer Police",
+      "artist": "Radiohead",
+      "album": "Live"
+    },
+    {
+      "id": "t-substr",
+      "path": "Main/substr.mp3",
+      "title": "MyKarmaSong",
+      "artist": "Indie",
+      "album": "Demo"
+    },
+    {
+      "id": "t-artist",
+      "path": "Main/artist.mp3",
+      "title": "No Surprises",
+      "artist": "Karma Band",
+      "album": "Bends"
+    },
+    {
+      "id": "t-album",
+      "path": "Main/album.mp3",
+      "title": "Track Z",
+      "artist": "Other",
+      "album": "Karma Anthology"
+    },
+    {
+      "id": "t-beyonce",
+      "path": "Pop/halo.mp3",
+      "title": "Halo",
+      "artist": "Beyoncé",
+      "album": "I Am... Sasha Fierce"
+    },
+    {
+      "id": "t-beyonce-title",
+      "path": "Pop/beyonce.mp3",
+      "title": "Beyoncé",
+      "artist": "Destiny",
+      "album": "Hits"
+    },
+    {
+      "id": "t-punct-1",
+      "path": "Rock/live.mp3",
+      "title": "Rock & Roll (Live!)",
+      "artist": "Led Zeppelin",
+      "album": "IV"
+    },
+    {
+      "id": "t-punct-2",
+      "path": "Rock/roll.mp3",
+      "title": "Rock-n-Roll",
+      "artist": "Various",
+      "album": "Classics"
+    },
+    {
+      "id": "t-kannada-1",
+      "path": "Regional/ka1.mp3",
+      "title": "ಕನ್ನಡ ಭಾವಗೀತೆಗಳು",
+      "artist": "C. Ashwath",
+      "album": "Bhavageethe"
+    },
+    {
+      "id": "t-kannada-2",
+      "path": "Regional/ka2.mp3",
+      "title": "ಕನ್ನಡ ಗೀತೆಗಳು",
+      "artist": "SPB",
+      "album": "Classics"
+    },
+    {
+      "id": "t-dup-b",
+      "path": "Shared/road_trip_b.mp3",
+      "title": "Road Trip",
+      "artist": "Bob",
+      "album": "Travel"
+    },
+    {
+      "id": "t-dup-a",
+      "path": "Shared/road_trip_a.mp3",
+      "title": "Road Trip",
+      "artist": "Alice",
+      "album": "Travel"
+    },
+    {
+      "id": "t-mitski",
+      "path": "Indie/12 - Mitski - Washing Machine Heart.mp3",
+      "title": "Washing Machine Heart",
+      "artist": "Mitski",
+      "album": "Be the Cowboy"
+    },
+    {
+      "id": "t-embedded-differs",
+      "path": "Main/track_01_raw_file.mp3",
+      "title": "Nights Like This",
+      "artist": "The Kid LAROI",
+      "album": "F*CK LOVE"
+    },
+    {
+      "id": "t-lights",
+      "path": "Pop/lights.mp3",
+      "title": "Lights",
+      "artist": "Ellie Goulding",
+      "album": "Halcyon"
+    }
+  ],
+  "cases": [
+    {
+      "name": "ranking tiers for Karma",
+      "query": "Karma",
+      "expectedIds": ["t-exact", "t-prefix", "t-tokens", "t-substr", "t-artist", "t-album"]
+    },
+    {
+      "name": "accent normalization Beyonce",
+      "query": "Beyonce",
+      "expectedIds": ["t-beyonce-title", "t-beyonce"]
+    },
+    {
+      "name": "punctuation normalization",
+      "query": "rock roll",
+      "expectedIds": ["t-punct-2", "t-punct-1"]
+    },
+    {
+      "name": "Kannada script vowel marks preserved",
+      "query": "ಕನ್ನಡ",
+      "expectedIds": ["t-kannada-2", "t-kannada-1"]
+    },
+    {
+      "name": "duplicate titles deterministic ID tie-breaker",
+      "query": "Road Trip",
+      "expectedIds": ["t-dup-a", "t-dup-b"]
+    },
+    {
+      "name": "artist plus partial song title",
+      "query": "mitski wash",
+      "expectedIds": ["t-mitski"]
+    },
+    {
+      "name": "embedded metadata differs from filename",
+      "query": "nights kid",
+      "expectedIds": ["t-embedded-differs"]
+    },
+    {
+      "name": "unrelated anagram rejected",
+      "query": "ghilt",
+      "expectedIds": []
+    },
+    {
+      "name": "empty query returns all items deterministically",
+      "query": "",
+      "expectedIds": [
+        "t-beyonce",
+        "t-exact",
+        "t-lights",
+        "t-beyonce-title",
+        "t-album",
+        "t-dup-a",
+        "t-dup-b",
+        "t-substr",
+        "t-punct-2",
+        "t-prefix",
+        "t-artist",
+        "t-kannada-2",
+        "t-embedded-differs",
+        "t-punct-1",
+        "t-kannada-1",
+        "t-mitski",
+        "t-tokens"
+      ]
+    }
+  ]
+}

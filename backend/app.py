@@ -173,7 +173,27 @@ def _load_or_generate_secret_key():
     return new_secret
 
 SECRET_KEY = _load_or_generate_secret_key()
-TOKEN_TTL  = int(os.environ.get("TOKEN_TTL", 86400 * 30))
+
+DEFAULT_TOKEN_TTL = 2592000  # 30 days in seconds (86400 * 30)
+
+def _load_and_validate_token_ttl(raw=None):
+    if raw is None:
+        raw = os.environ.get("TOKEN_TTL")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return DEFAULT_TOKEN_TTL
+    try:
+        val = int(raw)
+    except (ValueError, TypeError) as e:
+        raise ValueError(
+            f"Invalid TOKEN_TTL configuration: '{raw}' is not a valid integer. Expected positive integer number of seconds."
+        ) from e
+    if val <= 0:
+        raise ValueError(
+            f"Invalid TOKEN_TTL configuration: '{val}' must be a positive integer greater than 0."
+        )
+    return val
+
+TOKEN_TTL = _load_and_validate_token_ttl()
 
 if PASSWORD == "sangita123":
     print("[SECURITY WARNING] Default admin password 'sangita123' is active. Set SANGITA_PASS in production.")
@@ -1484,6 +1504,57 @@ def get_playlists():
                     result[folder] = [f"{folder}/{t}" for t in tracks]
     return jsonify(result)
 
+# Cache parsed tags by file modification time; only return tracks the user can stream.
+_track_metadata_cache = {}
+
+def _read_track_tags(full_path):
+    """Read and cache embedded title/artist/album tags for an audio file."""
+    try:
+        stamp = os.stat(full_path).st_mtime_ns
+        cached = _track_metadata_cache.get(full_path)
+        if not cached or cached[0] != stamp:
+            metadata = {}
+            if mutagen:
+                try:
+                    tags = mutagen.File(full_path, easy=True)
+                    if tags:
+                        metadata = {}
+                        for key in ("title", "artist", "album"):
+                            val = tags.get(key)
+                            if val:
+                                metadata[key] = val if isinstance(val, str) else str(val[0])
+                except Exception:
+                    metadata = {}
+            cached = (stamp, metadata)
+            _track_metadata_cache[full_path] = cached
+        return cached[1]
+    except (OSError, ValueError, TypeError):
+        return {}
+    except Exception:
+        return {}
+
+
+def _build_track_entry(full_path, filename, rel_path, source, dur_map, q):
+    """Build a track dict with embedded tag metadata, or return None if filtered out by q."""
+    fallback_title, fallback_artist = parse_track_name(filename)
+    tags = _read_track_tags(full_path)
+    title = tags.get("title") or fallback_title
+    artist = tags.get("artist") or fallback_artist
+    album = tags.get("album", "")
+    if q and not any(q in field.lower() for field in (title, artist, album, rel_path)):
+        return None
+    return {
+        "id": rel_path,
+        "path": rel_path,
+        "track_path": rel_path,
+        "title": title,
+        "artist": artist,
+        "album": album,
+        "duration": dur_map.get(rel_path),
+        "source": source,
+    }
+
+
 @app.route("/api/tracks", methods=["GET"])
 @require_auth
 def get_tracks():
@@ -1497,6 +1568,7 @@ def get_tracks():
     q = (request.args.get("q") or request.args.get("search") or "").strip().lower()
 
     dur_map = {}
+    conn = None
     try:
         conn = get_db()
         rows = conn.execute("SELECT path, duration FROM track_cache").fetchall()
@@ -1504,7 +1576,8 @@ def get_tracks():
     except Exception:
         pass
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
     result = []
     # 1. Root tracks (Library)
@@ -1513,18 +1586,9 @@ def get_tracks():
             for f in sorted(os.listdir(root)):
                 full_p = os.path.join(root, f)
                 if os.path.isfile(full_p) and f.lower().endswith(AUDIO_EXTS):
-                    title, artist = parse_track_name(f)
-                    if q and q not in title.lower() and q not in artist.lower() and q not in f.lower():
-                        continue
-                    result.append({
-                        "id": f,
-                        "path": f,
-                        "track_path": f,
-                        "title": title,
-                        "artist": artist,
-                        "duration": dur_map.get(f),
-                        "source": "Library"
-                    })
+                    entry = _build_track_entry(full_p, f, f, "Library", dur_map, q)
+                    if entry is not None:
+                        result.append(entry)
         except Exception:
             pass
 
@@ -1538,27 +1602,15 @@ def get_tracks():
                         full_p = os.path.join(folder_path, f)
                         if os.path.isfile(full_p) and f.lower().endswith(AUDIO_EXTS):
                             rel = f"{folder}/{f}"
-                            title, artist = parse_track_name(f)
-                            if q and q not in title.lower() and q not in artist.lower() and q not in rel.lower():
-                                continue
-                            result.append({
-                                "id": rel,
-                                "path": rel,
-                                "track_path": rel,
-                                "title": title,
-                                "artist": artist,
-                                "duration": dur_map.get(rel),
-                                "source": folder
-                            })
+                            entry = _build_track_entry(full_p, f, rel, folder, dur_map, q)
+                            if entry is not None:
+                                result.append(entry)
     except Exception:
         pass
 
     if request.args.get("format") == "list":
         return jsonify(result), 200
     return jsonify({"tracks": result, "total": len(result)}), 200
-
-# Cache parsed tags by file modification time; only return tracks the user can stream.
-_track_metadata_cache = {}
 
 @app.route("/api/track-metadata")
 @require_auth
@@ -1597,25 +1649,7 @@ def get_track_metadata():
         full_path = os.path.realpath(os.path.join(root, safe))
         if not full_path.startswith(root + os.sep) or not os.path.isfile(full_path):
             continue
-        try:
-            stamp = os.stat(full_path).st_mtime_ns
-            cached = _track_metadata_cache.get(full_path)
-            if not cached or cached[0] != stamp:
-                metadata = {}
-                if mutagen:
-                    try:
-                        tags = mutagen.File(full_path, easy=True)
-                        if tags:
-                            metadata = {key: str(tags.get(key, [""])[0]) for key in ("title", "artist", "album") if tags.get(key)}
-                    except Exception:
-                        metadata = {}
-                cached = (stamp, metadata)
-                _track_metadata_cache[full_path] = cached
-            result[track_path] = cached[1]
-        except (OSError, ValueError, TypeError):
-            continue
-        except Exception:
-            continue
+        result[track_path] = _read_track_tags(full_path)
     return jsonify(result)
 
 @app.route("/api/favorites", methods=["GET"])
@@ -3994,7 +4028,11 @@ def get_track_durations():
 @app.route("/api/durations")
 @require_auth
 def get_durations():
-    return jsonify(get_track_durations())
+    durations = get_track_durations()
+    return jsonify({
+        path: dur for path, dur in durations.items()
+        if user_can_access_track(g.user, path)
+    })
 
 @app.route("/api/stream/<path:filepath>")
 @require_auth

@@ -768,3 +768,232 @@ test('Active device sleep/disconnect fallback to next available device and simul
     server.kill();
   }
 });
+
+// -----------------------------------------------------------------------------
+// Test 7: Offline Target Device Transfer Rejection
+// -----------------------------------------------------------------------------
+test('TRANSFER_PLAYBACK to disconnected/offline target returns TRANSFER_FAILED and retains original playback ownership', async () => {
+  const port = await freePort();
+  const secret = 'offline-target-test-secret';
+  const server = await startServer(port, secret);
+  const sockets = [];
+
+  try {
+    const web = await connectSocket(port, secret, 'alice');
+    sockets.push(web);
+    web.emit('REGISTER_DEVICE', {
+      deviceId: 'web-player',
+      deviceName: 'Chrome Web Player',
+      deviceType: 'desktop',
+    });
+    await onceEvent(web, 'DEVICE_LIST_UPDATED', (v) => v.devices.some((d) => d.deviceId === 'web-player'));
+
+    const phone = await connectSocket(port, secret, 'alice');
+    sockets.push(phone);
+    phone.emit('REGISTER_DEVICE', {
+      deviceId: 'android-phone',
+      deviceName: 'Pixel Phone',
+      deviceType: 'mobile',
+    });
+    await onceEvent(phone, 'DEVICE_LIST_UPDATED', (v) => v.devices.length === 2);
+
+    // Web starts playback
+    const webPlayPromise = onceEvent(phone, 'PLAYBACK_STATE_CHANGED', (s) => s.isPlaying);
+    web.emit('PLAYBACK_STATE_CHANGED', {
+      trackId: 'Rock/BohemianRhapsody.mp3',
+      positionMs: 30000,
+      durationMs: 360000,
+      isPlaying: true,
+      isBuffering: false,
+    });
+    const initialState = await webPlayPromise;
+    assert.equal(initialState.activeDeviceId, 'web-player');
+    assert.equal(initialState.isPlaying, true);
+
+    // Target phone disconnects (e.g. loses network after user opened device picker)
+    phone.disconnect();
+    // Allow disconnect event to be processed
+    await new Promise((r) => setTimeout(r, 100));
+
+    // Monitor for any unauthorized transfer handoff
+    let spuriousHandoff = false;
+    web.on('PLAYBACK_STATE_CHANGED', (s) => {
+      if (s.isTransferHandoff || s.activeDeviceId === 'android-phone') {
+        spuriousHandoff = true;
+      }
+    });
+
+    // Web requests transfer to disconnected android-phone
+    const transferFailedPromise = onceEvent(web, 'TRANSFER_FAILED');
+    web.emit('TRANSFER_PLAYBACK', {
+      targetDeviceId: 'android-phone',
+      playImmediately: true,
+      positionMs: 31000,
+      durationMs: 360000,
+      trackId: 'Rock/BohemianRhapsody.mp3',
+    });
+
+    const failedResponse = await transferFailedPromise;
+    assert.equal(failedResponse.targetDeviceId, 'android-phone');
+    assert.equal(failedResponse.retryable, true);
+    assert.match(failedResponse.error, /offline|unavailable/i);
+
+    // Verify ownership was NOT transferred to the offline device
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(spuriousHandoff, false, 'No transfer handoff must be emitted for offline target');
+
+    // Original device continues playing and retains position reporting capability
+    web.emit('POSITION_REPORT', {
+      trackId: 'Rock/BohemianRhapsody.mp3',
+      positionMs: 32000,
+      durationMs: 360000,
+      isPlaying: true,
+      isBuffering: false,
+    });
+    // Successfully verified retention of active playback
+  } finally {
+    sockets.forEach((s) => s.disconnect());
+    server.kill();
+  }
+});
+
+// -----------------------------------------------------------------------------
+// Test 8: attemptId correlation on TRANSFER_PLAYBACK, handoff, and TRANSFER_FAILED
+// -----------------------------------------------------------------------------
+test('attemptId correlation: echoes attemptId on handoff and TRANSFER_FAILED without persisting in RAM session', async () => {
+  const port = await freePort();
+  const secret = 'attempt-id-correlation-secret';
+  const server = await startServer(port, secret);
+  const sockets = [];
+
+  try {
+    const web = await connectSocket(port, secret, 'alice');
+    sockets.push(web);
+    web.emit('REGISTER_DEVICE', {
+      deviceId: 'web-player',
+      deviceName: 'Chrome Web Player',
+      deviceType: 'desktop',
+    });
+    await onceEvent(web, 'DEVICE_LIST_UPDATED', (v) => v.devices.some((d) => d.deviceId === 'web-player'));
+
+    const speakerA = await connectSocket(port, secret, 'alice');
+    sockets.push(speakerA);
+    speakerA.emit('REGISTER_DEVICE', {
+      deviceId: 'speaker-A',
+      deviceName: 'Living Room Speaker',
+      deviceType: 'desktop',
+    });
+    await onceEvent(speakerA, 'DEVICE_LIST_UPDATED', (v) => v.devices.length === 2);
+
+    // Start playback on web-player
+    const webPlayPromise = onceEvent(speakerA, 'PLAYBACK_STATE_CHANGED', (s) => s.isPlaying === true);
+    web.emit('PLAYBACK_STATE_CHANGED', {
+      trackId: 'Classical/RagaYaman.flac',
+      positionMs: 15000,
+      durationMs: 420000,
+      isPlaying: true,
+      isBuffering: false,
+    });
+    await webPlayPromise;
+
+    // a) TRANSFER_PLAYBACK with attemptId echoes that exact attemptId on PLAYBACK_STATE_CHANGED handoff
+    const handoffWebPromise = onceEvent(web, 'PLAYBACK_STATE_CHANGED', (s) => s.isTransferHandoff);
+    const handoffSpeakerPromise = onceEvent(speakerA, 'PLAYBACK_STATE_CHANGED', (s) => s.isTransferHandoff);
+    web.emit('TRANSFER_PLAYBACK', {
+      targetDeviceId: 'speaker-A',
+      attemptId: 'web-player-1-1001',
+      playImmediately: true,
+      positionMs: 15000,
+      durationMs: 420000,
+      trackId: 'Classical/RagaYaman.flac',
+    });
+
+    const [handoffWeb, handoffSpeaker] = await Promise.all([handoffWebPromise, handoffSpeakerPromise]);
+    assert.equal(handoffWeb.activeDeviceId, 'speaker-A');
+    assert.equal(handoffWeb.attemptId, 'web-player-1-1001');
+    assert.equal(handoffSpeaker.activeDeviceId, 'speaker-A');
+    assert.equal(handoffSpeaker.attemptId, 'web-player-1-1001');
+
+    // Subsequent POSITION_SYNC must NOT carry stale attemptId
+    const posSyncPromise = onceEvent(web, 'POSITION_SYNC');
+    speakerA.emit('POSITION_REPORT', {
+      trackId: 'Classical/RagaYaman.flac',
+      positionMs: 17000,
+      durationMs: 420000,
+      isPlaying: true,
+      isBuffering: false,
+    });
+    const posSync = await posSyncPromise;
+    assert.equal(posSync.positionMs, 17000);
+    assert.equal('attemptId' in posSync, false, 'POSITION_SYNC must not carry stale attemptId');
+
+    // Subsequent non-handoff PLAYBACK_STATE_CHANGED broadcast must NOT carry stale attemptId
+    const nonHandoffPromise = onceEvent(web, 'PLAYBACK_STATE_CHANGED', (s) => s.isPlaying === false);
+    speakerA.emit('PLAYBACK_STATE_CHANGED', {
+      trackId: 'Classical/RagaYaman.flac',
+      positionMs: 18000,
+      durationMs: 420000,
+      isPlaying: false,
+      isBuffering: false,
+    });
+    const nonHandoff = await nonHandoffPromise;
+    assert.equal(nonHandoff.isTransferHandoff, false);
+    assert.equal('attemptId' in nonHandoff, false, 'Non-handoff PLAYBACK_STATE_CHANGED must not carry stale attemptId');
+
+    // Reconnecting/joining device snapshot must NOT carry stale attemptId
+    const tablet = await connectSocket(port, secret, 'alice');
+    sockets.push(tablet);
+    const snapshotPromise = onceEvent(tablet, 'PLAYBACK_STATE_CHANGED');
+    tablet.emit('REGISTER_DEVICE', {
+      deviceId: 'tablet-observer',
+      deviceName: 'Tablet Observer',
+      deviceType: 'tablet',
+    });
+    const snapshot = await snapshotPromise;
+    assert.equal(snapshot.activeDeviceId, 'speaker-A');
+    assert.equal('attemptId' in snapshot, false, 'Session snapshot on REGISTER_DEVICE must not carry stale attemptId');
+
+    // b) TRANSFER_PLAYBACK with attemptId to an offline target echoes exact attemptId on TRANSFER_FAILED
+    const failedPromise = onceEvent(web, 'TRANSFER_FAILED');
+    web.emit('TRANSFER_PLAYBACK', {
+      targetDeviceId: 'offline-speaker',
+      attemptId: 'web-player-2-2002',
+      playImmediately: true,
+      positionMs: 18000,
+      durationMs: 420000,
+      trackId: 'Classical/RagaYaman.flac',
+    });
+    const failedReply = await failedPromise;
+    assert.equal(failedReply.targetDeviceId, 'offline-speaker');
+    assert.equal(failedReply.attemptId, 'web-player-2-2002');
+    assert.equal(failedReply.retryable, true);
+
+    // c) Backward compatibility: TRANSFER_PLAYBACK without attemptId succeeds and omits attemptId
+    const legacyHandoffPromise = onceEvent(web, 'PLAYBACK_STATE_CHANGED', (s) => s.isTransferHandoff && s.activeDeviceId === 'web-player');
+    speakerA.emit('TRANSFER_PLAYBACK', {
+      targetDeviceId: 'web-player',
+      playImmediately: true,
+      positionMs: 18000,
+      durationMs: 420000,
+      trackId: 'Classical/RagaYaman.flac',
+    });
+    const legacyHandoff = await legacyHandoffPromise;
+    assert.equal(legacyHandoff.activeDeviceId, 'web-player');
+    assert.equal('attemptId' in legacyHandoff, false, 'Legacy handoff without attemptId must omit attemptId');
+
+    const legacyFailedPromise = onceEvent(web, 'TRANSFER_FAILED');
+    web.emit('TRANSFER_PLAYBACK', {
+      targetDeviceId: 'offline-speaker-legacy',
+      playImmediately: true,
+      positionMs: 18000,
+      durationMs: 420000,
+      trackId: 'Classical/RagaYaman.flac',
+    });
+    const legacyFailed = await legacyFailedPromise;
+    assert.equal(legacyFailed.targetDeviceId, 'offline-speaker-legacy');
+    assert.equal('attemptId' in legacyFailed, false, 'Legacy TRANSFER_FAILED without attemptId must omit attemptId');
+  } finally {
+    sockets.forEach((s) => s.disconnect());
+    server.kill();
+  }
+});

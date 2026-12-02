@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react'
 import SangitaLogo from './SangitaLogo.jsx'
+import { rankMatch, normalizeSearchText, compareSearchResults } from '../utils/searchEngine.js'
 
 function strHue(str) {
   let h = 0;
@@ -123,11 +124,12 @@ function PlaylistItemRow({
   username
 }) {
   const isPublic = visibility === 'public'
+  const ownerName = meta?.owner || meta?.curator
   const isOwner = meta?.is_owner !== undefined
     ? meta.is_owner
     : (meta?.isOwner !== undefined
       ? meta.isOwner
-      : (meta?.owner && username ? meta.owner === username : true))
+      : (ownerName && username ? ownerName === username : (ownerName ? false : true)))
   const canDelete = name !== 'Favorites' && onDelete && (meta?.id || meta?.owner || isMyPlaylist)
 
   const handleClick = () => {
@@ -199,6 +201,7 @@ function PlaylistItemRow({
 function Sidebar({
   playlists = {},
   currentPlaylist,
+  activePlaylistMeta,
   onSelect,
   isOpen,
   sidebarCollapsed,
@@ -339,10 +342,11 @@ function Sidebar({
 
   const allNames = Object.keys(playlists)
 
-  const isUserCreated = (name) => {
+  const isUserCreated = (name, meta) => {
     if (name === 'Favorites') return true
     if (Array.isArray(userPlaylists) && userPlaylists.includes(name)) return true
-    if (playlistMetadata[name]?.isUserPlaylist || playlistMetadata[name]?.isOwner || playlistMetadata[name]?.owner) return true
+    const m = meta || playlistMetadata[name]
+    if (m?.isUserPlaylist || m?.isOwner || m?.is_owner || m?.owner) return true
     return false
   }
 
@@ -358,16 +362,18 @@ function Sidebar({
     return isArtistName(name)
   }
 
-  const isItemVisible = (name) => {
+  const isItemVisible = (item) => {
+    const name = typeof item === 'string' ? item : item.name
     if (name === 'Favorites') return true
-    if (savedArtistMap.has(name)) return true
-    const meta = playlistMetadata[name]
+    if (savedArtistMap.has(name) || (typeof item === 'object' && item.isArtist)) return true
+    const meta = (typeof item === 'object' ? item.meta : null) || (typeof item === 'object' && item.id ? playlistMetadata[item.id] : null) || playlistMetadata[name]
     if (meta && !meta.isFolderPlaylist) {
+      const ownerName = meta.owner || meta.curator
       const isOwner = meta.is_owner !== undefined
         ? meta.is_owner
         : (meta.isOwner !== undefined
           ? meta.isOwner
-          : (meta.owner && username ? meta.owner === username : true))
+          : (ownerName && username ? ownerName === username : (ownerName ? false : true)))
       const isSaved = meta.is_saved !== undefined ? meta.is_saved : Boolean(meta.isSaved)
       if (!isOwner && !isSaved) {
         return false
@@ -376,44 +382,132 @@ function Sidebar({
     return true
   }
 
-  // Combined distinct non-fav names from playlists and savedArtists
-  const candidateNames = React.useMemo(() => {
-    const names = new Set()
-    allNames.forEach(n => {
-      if (n !== 'Favorites') names.add(n)
-    })
-    savedArtistMap.forEach((_, aName) => {
-      if (aName !== 'Favorites') names.add(aName)
-    })
-    return Array.from(names)
-  }, [allNames, savedArtistMap])
+  // Combined distinct items preserving stable id and distinct playlists with identical names
+  const candidateItems = React.useMemo(() => {
+    const items = []
+    const seenIds = new Set()
 
-  // Filter based on search query for non-Favorites items
-  const nonFavNames = candidateNames.filter(name =>
-    isItemVisible(name) && name.toLowerCase().includes(libSearch.toLowerCase())
-  )
+    // 1. Items from playlistMetadata (indexed by stable id)
+    if (playlistMetadata && typeof playlistMetadata === 'object') {
+      Object.entries(playlistMetadata).forEach(([key, meta]) => {
+        if (!meta || typeof meta !== 'object') return
+        const id = meta.id || key
+        const title = meta.title || meta.name || key
+        if (!title || title === 'Favorites' || seenIds.has(id)) return
+        seenIds.add(id)
+        items.push({
+          id,
+          name: title,
+          meta,
+          isArtist: false,
+        })
+      })
+    }
+
+    // 2. Playlists from playlists map that weren't in playlistMetadata
+    allNames.forEach(n => {
+      if (n === 'Favorites') return
+      const existing = items.find(it => it.name === n || it.id === n)
+      if (!existing && !seenIds.has(n)) {
+        seenIds.add(n)
+        items.push({
+          id: n,
+          name: n,
+          meta: playlistMetadata[n] || null,
+          isArtist: isArtist(n)
+        })
+      }
+    })
+
+    // 3. Saved artists
+    savedArtistMap.forEach((art, aName) => {
+      if (aName === 'Favorites') return
+      const id = typeof art === 'object' ? (art?.id || aName) : aName
+      if (!seenIds.has(id) && !items.some(it => it.name === aName && it.isArtist)) {
+        seenIds.add(id)
+        items.push({
+          id,
+          name: aName,
+          meta: art,
+          isArtist: true,
+          artistData: art
+        })
+      }
+    })
+
+    return items
+  }, [allNames, playlistMetadata, savedArtistMap, classMap])
+
+  // Filter based on search query using shared rankMatch engine
+  const nonFavItems = React.useMemo(() => {
+    const visible = candidateItems.filter(isItemVisible)
+    if (!libSearch.trim()) return visible
+
+    return visible.filter(item => {
+      const meta = item.meta || (item.id && playlistMetadata[item.id]) || playlistMetadata[item.name] || {}
+      const rank = rankMatch(libSearch, item.name, {
+        description: meta.description,
+        curator: meta.curator || meta.owner,
+        owner: meta.owner,
+        artist: item.isArtist ? item.name : undefined
+      })
+      return rank !== null
+    })
+  }, [candidateItems, isItemVisible, libSearch, playlistMetadata])
 
   // Filter based on filterType ('all', 'playlists', 'artists')
-  const filteredNonFavNames = nonFavNames.filter(name => {
-    const artist = isArtist(name)
-    if (filterType === 'playlists') return !artist
-    if (filterType === 'artists') return artist
-    return true // 'all'
-  })
+  const filteredNonFavItems = React.useMemo(() => {
+    return nonFavItems.filter(item => {
+      const artist = item.isArtist || isArtist(item.name)
+      if (filterType === 'playlists') return !artist
+      if (filterType === 'artists') return artist
+      return true // 'all'
+    })
+  }, [nonFavItems, filterType])
 
-  // Sort alphabetically
-  filteredNonFavNames.sort((a, b) => a.localeCompare(b))
+  // Sort items (alphabetically or by search rank)
+  const sortedNonFavItems = React.useMemo(() => {
+    const copy = [...filteredNonFavItems]
+    if (!libSearch.trim()) {
+      copy.sort((a, b) => a.name.localeCompare(b.name))
+      return copy
+    }
+    const normQ = normalizeSearchText(libSearch)
+    copy.sort((a, b) => {
+      const metaA = a.meta || (a.id && playlistMetadata[a.id]) || playlistMetadata[a.name] || {}
+      const metaB = b.meta || (b.id && playlistMetadata[b.id]) || playlistMetadata[b.name] || {}
+      const rankA = rankMatch(libSearch, a.name, {
+        description: metaA.description,
+        curator: metaA.curator || metaA.owner,
+        owner: metaA.owner,
+        artist: a.isArtist ? a.name : undefined
+      }) || { tier: 99, matchLength: 0 }
+      const rankB = rankMatch(libSearch, b.name, {
+        description: metaB.description,
+        curator: metaB.curator || metaB.owner,
+        owner: metaB.owner,
+        artist: b.isArtist ? b.name : undefined
+      }) || { tier: 99, matchLength: 0 }
+      const itemA = { matchTier: rankA.tier, matchTitle: a.name, matchId: a.id }
+      const itemB = { matchTier: rankB.tier, matchTitle: b.name, matchId: b.id }
+      return compareSearchResults(itemA, itemB, normQ)
+    })
+    return copy
+  }, [filteredNonFavItems, libSearch, playlistMetadata])
 
   const favTracks = playlists['Favorites']
   const hasFavoritesTracks = Array.isArray(favTracks) ? favTracks.length > 0 : Boolean(favTracks)
-  const otherItemsExist = candidateNames.some(n => isItemVisible(n))
+  const otherItemsExist = candidateItems.some(it => isItemVisible(it))
 
   const hasFavorites = 'Favorites' in playlists && (hasFavoritesTracks || otherItemsExist) && (
-    !libSearch || 'favorites'.includes(libSearch.toLowerCase())
+    !libSearch.trim() || rankMatch(libSearch, 'Favorites') !== null
   )
 
-  // Unified list: Favorites ALWAYS pinned at the top, followed directly by all remaining items sorted alphabetically
-  const visibleItems = hasFavorites ? ['Favorites', ...filteredNonFavNames] : filteredNonFavNames
+  // Unified list: Favorites ALWAYS pinned at the top, followed directly by all remaining items sorted
+  const visibleItems = React.useMemo(() => {
+    const favItem = { id: 'Favorites', name: 'Favorites', meta: null, isArtist: false }
+    return hasFavorites ? [favItem, ...sortedNonFavItems] : sortedNonFavItems
+  }, [hasFavorites, sortedNonFavItems])
   const totalVisibleCount = visibleItems.length
 
   return (
@@ -624,18 +718,23 @@ function Sidebar({
           </div>
         ) : (
           <div className="sidebar-section" data-testid="sidebar-section-unified">
-            {visibleItems.map(name => {
-              const savedArtistObj = savedArtistMap.get(name)
-              const count = savedArtistObj?.track_count ?? savedArtistObj?.tracks?.length ?? (playlists[name]?.length || 0)
-              const firstTrack = savedArtistObj?.first_track_path ?? (Array.isArray(savedArtistObj?.tracks) ? savedArtistObj.tracks[0] : null) ?? playlists[name]?.[0]
-              const isActive = name === currentPlaylist
-              const isArtistItem = isArtist(name)
-              const isMyPlaylistItem = isUserCreated(name)
-              const visibility = playlistMetadata[name]?.visibility || 'private'
+            {visibleItems.map(item => {
+              const name = typeof item === 'string' ? item : item.name
+              const meta = (typeof item === 'object' ? item.meta : null) || (typeof item === 'object' && item.id ? playlistMetadata[item.id] : null) || playlistMetadata[name]
+              const savedArtistObj = (typeof item === 'object' && item.artistData) || savedArtistMap.get(name)
+              const count = meta?.trackCount ?? meta?.tracks?.length ?? savedArtistObj?.track_count ?? savedArtistObj?.tracks?.length ?? (playlists[name]?.length || 0)
+              const firstTrack = (Array.isArray(meta?.tracks) && meta.tracks[0]?.path) ?? savedArtistObj?.first_track_path ?? (Array.isArray(savedArtistObj?.tracks) ? savedArtistObj.tracks[0] : null) ?? playlists[name]?.[0]
+              const isActive = (meta?.id && activePlaylistMeta?.id)
+                ? activePlaylistMeta.id === meta.id
+                : (name === currentPlaylist)
+              const isArtistItem = (typeof item === 'object' && item.isArtist) || isArtist(name)
+              const isMyPlaylistItem = isUserCreated(name, meta)
+              const visibility = meta?.visibility || 'private'
+              const stableKey = typeof item === 'object' ? (item.id || name) : name
 
               return (
                 <PlaylistItemRow
-                  key={name}
+                  key={stableKey}
                   name={name}
                   count={count}
                   firstTrack={firstTrack}
@@ -645,7 +744,7 @@ function Sidebar({
                   isMyPlaylist={isMyPlaylistItem}
                   visibility={visibility}
                   sidebarCollapsed={sidebarCollapsed}
-                  meta={playlistMetadata[name]}
+                  meta={meta}
                   onSelect={onSelect}
                   onSelectArtist={onSelectArtist}
                   artistData={savedArtistObj}

@@ -3745,6 +3745,23 @@ body:has(.fullscreen-mode) .main-scroll-body,
   color: #fff !important;
 }
 
+.device-panel-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 18px;
+  background: rgba(239, 68, 68, 0.12);
+  border-bottom: 1px solid rgba(239, 68, 68, 0.35);
+  color: var(--text);
+  font-size: 0.8rem;
+}
+
+.device-panel-error-text {
+  flex: 1;
+  min-width: 0;
+}
+
 .device-panel-footer {
   padding: 12px 22px;
   font-size: 10px;

@@ -496,6 +496,107 @@ class TestMultiUserAuthorization(unittest.TestCase):
         res_b = self.client.get('/api/stream/Folder_B/track_b1.mp3', headers=legacy_headers)
         self.assertEqual(res_b.status_code, 403)
 
+    def test_09_durations_tracks_and_metadata_privacy_isolation(self):
+        """
+        Verify /api/durations, /api/tracks, and /api/track-metadata strictly filter by user permissions
+        even when the server-wide durations cache is populated by another user/admin.
+        """
+        # Populate server-wide _durations_cache via admin
+        app_mod._durations_cache = {"ts": 0, "data": None}
+        res_admin_dur = self.client.get('/api/durations', headers=self.admin_headers)
+        self.assertEqual(res_admin_dur.status_code, 200)
+        admin_dur_keys = list(res_admin_dur.get_json().keys())
+        self.assertTrue(any(k.startswith('Folder_A/') for k in admin_dur_keys))
+        self.assertTrue(any(k.startswith('Folder_B/') for k in admin_dur_keys))
+
+        # User Beta (Folder_B only) must NEVER see Folder_A/ paths in /api/durations
+        res_beta_dur = self.client.get('/api/durations', headers=self.beta_headers)
+        self.assertEqual(res_beta_dur.status_code, 200)
+        beta_dur_data = res_beta_dur.get_json()
+        self.assertIn('Folder_B/track_b1.mp3', beta_dur_data)
+        self.assertFalse(
+            any(k.startswith('Folder_A/') for k in beta_dur_data.keys()),
+            f"User Beta /api/durations leaked Folder_A paths: {list(beta_dur_data.keys())}"
+        )
+
+        # User Alpha (Folder_A only) must NEVER see Folder_B/ paths in /api/durations
+        res_alpha_dur = self.client.get('/api/durations', headers=self.alpha_headers)
+        self.assertEqual(res_alpha_dur.status_code, 200)
+        alpha_dur_data = res_alpha_dur.get_json()
+        self.assertIn('Folder_A/track_a1.mp3', alpha_dur_data)
+        self.assertFalse(
+            any(k.startswith('Folder_B/') for k in alpha_dur_data.keys()),
+            f"User Alpha /api/durations leaked Folder_B paths: {list(alpha_dur_data.keys())}"
+        )
+
+        # User Beta /api/tracks must NEVER contain Folder_A/ paths
+        res_beta_tracks = self.client.get('/api/tracks', headers=self.beta_headers)
+        self.assertEqual(res_beta_tracks.status_code, 200)
+        beta_track_paths = [t['path'] for t in res_beta_tracks.get_json().get('tracks', [])]
+        self.assertIn('Folder_B/track_b1.mp3', beta_track_paths)
+        self.assertFalse(
+            any(p.startswith('Folder_A/') for p in beta_track_paths),
+            f"User Beta /api/tracks leaked Folder_A paths: {beta_track_paths}"
+        )
+
+        # User Beta /api/track-metadata must NEVER contain Folder_A/ paths
+        res_beta_meta = self.client.get('/api/track-metadata', headers=self.beta_headers)
+        self.assertEqual(res_beta_meta.status_code, 200)
+        beta_meta_keys = list(res_beta_meta.get_json().keys())
+        self.assertIn('Folder_B/track_b1.mp3', beta_meta_keys)
+        self.assertFalse(
+            any(k.startswith('Folder_A/') for k in beta_meta_keys),
+            f"User Beta /api/track-metadata leaked Folder_A paths: {beta_meta_keys}"
+        )
+
+    def test_10_tracks_returns_embedded_metadata_and_search(self):
+        """
+        Verify /api/tracks returns embedded title, artist, and album tags (via _read_track_tags)
+        when they differ from the filename, and supports searching across title/artist/album.
+        """
+        from unittest.mock import patch
+
+        real_a1 = os.path.realpath(self.track_a1)
+        app_mod._track_metadata_cache.pop(self.track_a1, None)
+        app_mod._track_metadata_cache.pop(real_a1, None)
+
+        def fake_mutagen_file(path, easy=False):
+            if os.path.realpath(path) == real_a1 and easy:
+                return {
+                    'title': ['Raag Yaman Live'],
+                    'artist': ['Pandit Test'],
+                    'album': ['Midnight Ragas'],
+                }
+            return None
+
+        try:
+            with patch.object(app_mod.mutagen, 'File', side_effect=fake_mutagen_file):
+                res = self.client.get('/api/tracks', headers=self.alpha_headers)
+                self.assertEqual(res.status_code, 200)
+                tracks = res.get_json().get('tracks', [])
+                by_path = {t['path']: t for t in tracks}
+                self.assertIn('Folder_A/track_a1.mp3', by_path)
+                t_a1 = by_path['Folder_A/track_a1.mp3']
+                self.assertEqual(t_a1['title'], 'Raag Yaman Live')
+                self.assertEqual(t_a1['artist'], 'Pandit Test')
+                self.assertEqual(t_a1['album'], 'Midnight Ragas')
+
+                # Search query matches embedded album/artist/title
+                res_q_album = self.client.get('/api/tracks?q=midnight%20ragas', headers=self.alpha_headers)
+                self.assertEqual(res_q_album.status_code, 200)
+                q_paths = [t['path'] for t in res_q_album.get_json().get('tracks', [])]
+                self.assertEqual(q_paths, ['Folder_A/track_a1.mp3'])
+
+                res_q_artist = self.client.get('/api/tracks?q=pandit%20test', headers=self.alpha_headers)
+                self.assertEqual(res_q_artist.status_code, 200)
+                self.assertEqual(
+                    [t['path'] for t in res_q_artist.get_json().get('tracks', [])],
+                    ['Folder_A/track_a1.mp3']
+                )
+        finally:
+            app_mod._track_metadata_cache.pop(self.track_a1, None)
+            app_mod._track_metadata_cache.pop(real_a1, None)
+
 
 if __name__ == '__main__':
     unittest.main()

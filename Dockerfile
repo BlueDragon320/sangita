@@ -15,4 +15,4 @@ COPY --from=builder /app/frontend/dist ./static
 
 RUN mkdir -p /app/music
 EXPOSE 5000
-CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "2", "--timeout", "120", "--access-logfile", "-", "--error-logfile", "-", "app:app"]
+CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "2", "--timeout", "120", "--access-logfile", "-", "--access-logformat", "%(m)s %(U)s %(s)s %(M)sms", "--error-logfile", "-", "app:app"]

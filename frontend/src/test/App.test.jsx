@@ -442,7 +442,7 @@ describe('App Component Full Integration', () => {
       expect(saveCalled).toBe(true)
       expect(cloneCalled).toBe(false)
       expect(playlistFetchCount).toBeGreaterThan(initialFetchCount)
-      expect(screen.getByTestId('toast-notification')).toHaveTextContent(/Saved playlist to your library/)
+      expect(screen.getByTestId('toast-notification')).toHaveTextContent(/Saved (?:playlist|"Community Anthems") to your library/)
     })
   })
 
@@ -514,7 +514,7 @@ describe('App Component Full Integration', () => {
     await waitFor(() => {
       expect(saveCalled).toBe(true)
       expect(cloneCalled).toBe(false)
-      expect(screen.getByTestId('toast-notification')).toHaveTextContent(/Saved playlist to your library/)
+      expect(screen.getByTestId('toast-notification')).toHaveTextContent(/Saved (?:playlist|"Chill Vibes") to your library/)
     })
   })
 
