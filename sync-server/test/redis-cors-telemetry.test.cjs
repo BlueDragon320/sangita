@@ -482,6 +482,16 @@ test('CORS_ORIGIN comma-separated allowlist parsing and enforcement for HTTP and
         }),
       (err) => Boolean(err)
     );
+
+    // Same-host proxied Origin (e.g. LAN IP or Cloudflare Tunnel via Nginx) connects cleanly
+    const sameHostSocket = await connectSocket(port, secret, 'alice', {
+      extraHeaders: {
+        Origin: 'https://tunnel.sangita.local',
+        Host: 'tunnel.sangita.local',
+      },
+    });
+    sockets.push(sameHostSocket);
+    assert.equal(sameHostSocket.connected, true);
   } finally {
     sockets.forEach((s) => s.disconnect());
     server.kill();

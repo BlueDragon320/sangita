@@ -44,16 +44,38 @@ function parseCorsOrigins(raw) {
 }
 
 /**
- * Build a cors `origin` option for Express and Socket.IO.
+ * Check whether an incoming request Origin is allowed by either the configured
+ * CORS_ORIGIN allowlist or a same-host match (e.g. behind Nginx / Cloudflare Tunnel).
  */
-function createCorsOriginOption(allowedOrigins) {
-  if (allowedOrigins === '*') return '*';
+function isOriginAllowed(req, allowSet) {
+  if (!allowSet) return true;
+  const reqOrigin = req?.headers?.origin;
+  if (!reqOrigin) return true;
+  if (allowSet.has(reqOrigin)) return true;
+  const rawHost = req?.headers?.['x-forwarded-host'] || req?.headers?.host;
+  if (rawHost) {
+    const firstHost = String(rawHost).split(',')[0].trim().toLowerCase();
+    try {
+      const originHost = new URL(reqOrigin).host.toLowerCase();
+      if (originHost && originHost === firstHost) {
+        return true;
+      }
+    } catch (_) {}
+  }
+  return false;
+}
+
+/**
+ * Build a dynamic cors options delegate for Express and Socket.IO.
+ */
+function createCorsOptionsDelegate(allowedOrigins) {
+  if (allowedOrigins === '*') {
+    return (_req, callback) => callback(null, { origin: '*', methods: ['GET', 'POST'] });
+  }
   const allowSet = new Set(allowedOrigins);
-  return (origin, callback) => {
-    if (!origin || allowSet.has(origin)) {
-      return callback(null, true);
-    }
-    return callback(null, false);
+  return (req, callback) => {
+    const allowed = isOriginAllowed(req, allowSet);
+    callback(null, { origin: allowed, methods: ['GET', 'POST'] });
   };
 }
 
@@ -64,10 +86,10 @@ const HANDOFF_EVENTS_MAX = 200;
 const CORS_ORIGIN        = process.env.CORS_ORIGIN || '*';
 const allowedOrigins     = parseCorsOrigins(CORS_ORIGIN);
 const allowedOriginSet   = Array.isArray(allowedOrigins) ? new Set(allowedOrigins) : null;
-const corsOriginOption   = createCorsOriginOption(allowedOrigins);
+const corsOptionsDelegate = createCorsOptionsDelegate(allowedOrigins);
 
 const app = express();
-app.use(cors({ origin: corsOriginOption, methods: ['GET', 'POST'] }));
+app.use(cors(corsOptionsDelegate));
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
@@ -78,11 +100,9 @@ app.use((_req, res, next) => {
 const httpServer = createServer(app);
 
 const io = new Server(httpServer, {
-  cors: { origin: corsOriginOption, methods: ['GET', 'POST'] },
+  cors: corsOptionsDelegate,
   allowRequest: (req, callback) => {
-    if (!allowedOriginSet) return callback(null, true);
-    const reqOrigin = req.headers.origin;
-    if (!reqOrigin || allowedOriginSet.has(reqOrigin)) {
+    if (isOriginAllowed(req, allowedOriginSet)) {
       return callback(null, true);
     }
     return callback('Origin not allowed by CORS', false);
